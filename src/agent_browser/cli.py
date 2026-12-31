@@ -177,6 +177,15 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--exclude-console-level",
+        default=argparse.SUPPRESS,
+        metavar="LEVELS",
+        help=(
+            "comma-separated console levels (e.g. warning,debug); matching console "
+            "events are dropped from event streams and batch deltas"
+        ),
+    )
+    parser.add_argument(
         "--dialog-timeout",
         type=int,
         default=argparse.SUPPRESS,
@@ -250,6 +259,9 @@ def cli_layer(args: argparse.Namespace) -> Layer:
     if "exclude_url" in passed:
         patterns = [p.strip() for p in passed["exclude_url"].split(",") if p.strip()]
         put("server", "exclude_url_patterns", patterns)
+    if "exclude_console_level" in passed:
+        levels = [p.strip() for p in passed["exclude_console_level"].split(",") if p.strip()]
+        put("server", "exclude_console_levels", levels)
     if "dialog_timeout" in passed:
         put("server", "dialog_timeout_ms", passed["dialog_timeout"])
     if passed.get("debug"):

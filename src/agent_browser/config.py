@@ -70,6 +70,7 @@ ENV_MAP: dict[str, tuple[str, ...]] = {
     "AGENT_BROWSER_CDP_SHARE": ("cdp", "share"),
     "AGENT_BROWSER_CDP_SHARE_PORT": ("cdp", "share_port"),
     "AGENT_BROWSER_EXCLUDE_URL": ("server", "exclude_url_patterns"),
+    "AGENT_BROWSER_EXCLUDE_CONSOLE_LEVEL": ("server", "exclude_console_levels"),
 }
 
 Layer = dict[str, Any]
@@ -195,6 +196,7 @@ class ServerOptions:
     coalesce_ms: int = DEFAULT_COALESCE_MS
     artifact_ttl_s: int = DEFAULT_ARTIFACT_TTL_S
     exclude_url_patterns: list[str] | None = None
+    exclude_console_levels: list[str] | None = None
     debug: bool = False
     fail_fast: bool = False
 
@@ -355,6 +357,18 @@ def build_options(merged: Mapping[str, Any]) -> ServerOptions:
             )
         server_values["exclude_url_patterns"] = [
             _expect("server", "exclude_url_patterns", p, str) for p in raw
+        ] or None
+    if "exclude_console_levels" in server_values:
+        raw = server_values["exclude_console_levels"]
+        if isinstance(raw, str):
+            raw = [p.strip() for p in raw.split(",") if p.strip()]
+        if not isinstance(raw, list):
+            raise ValueError(
+                f"[server] exclude_console_levels: expected a list or comma-separated string, "
+                f"got {raw!r}"
+            )
+        server_values["exclude_console_levels"] = [
+            _expect("server", "exclude_console_levels", p, str) for p in raw
         ] or None
 
     camoufox_values = dict(merged.get("camoufox", {}))

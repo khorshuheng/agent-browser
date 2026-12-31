@@ -468,6 +468,51 @@ async def test_exclude_console_level_works_with_sse(
     assert "sse-warn" not in texts
 
 
+async def test_exclude_console_level_config_fallback(
+    app: Any, client: httpx.AsyncClient, web_server: str
+) -> None:
+    """Config-level exclude_console_levels applies when no query param is given."""
+    options = app.state.options
+    original = options.exclude_console_levels
+    options.exclude_console_levels = ["warning"]
+    try:
+        await act(client, action="navigate", url=web(web_server, "form.html"))
+        await act(
+            client,
+            action="evaluate",
+            expression="console.warn('cfg-warn'); console.error('cfg-err'); true",
+        )
+
+        async def has_both() -> dict[str, Any] | None:
+            # Temporarily lift the config filter to confirm both events exist.
+            options.exclude_console_levels = None
+            response = await client.get("/tabs/default/events.json", params={"types": "console"})
+            options.exclude_console_levels = ["warning"]
+            body = response.json()
+            texts = {e.get("text") for e in body["events"]}
+            return body if {"cfg-warn", "cfg-err"} <= texts else None
+
+        await wait_for(has_both)
+
+        # Now with the config filter active and no query param: warning is gone.
+        response = await client.get("/tabs/default/events.json", params={"types": "console"})
+        assert response.status_code == 200
+        texts = {e.get("text") for e in response.json()["events"]}
+        assert "cfg-warn" not in texts
+        assert "cfg-err" in texts
+
+        # Per-call param overrides the config.
+        response = await client.get(
+            "/tabs/default/events.json",
+            params={"types": "console", "exclude_console_level": "error"},
+        )
+        texts = {e.get("text") for e in response.json()["events"]}
+        assert "cfg-err" not in texts
+        assert "cfg-warn" in texts
+    finally:
+        options.exclude_console_levels = original
+
+
 async def test_set_files_and_drop_files(
     client: httpx.AsyncClient, web_server: str, tmp_path: Path
 ) -> None:
@@ -1126,6 +1171,30 @@ def test_exclude_urls_helper() -> None:
     assert ("navigation", "https://datadoghq.com/nav") in types_urls
     # Non-matching network event survives.
     assert ("response", "https://api.example.com/b") in types_urls
+
+
+def test_exclude_console_levels_helper() -> None:
+    from agent_browser.executor import _exclude_console_levels
+
+    events = [
+        {"type": "console", "data": {"level": "warning", "text": "w"}},
+        {"type": "console", "data": {"level": "error", "text": "e"}},
+        {"type": "console", "data": {"level": "log", "text": "l"}},
+        {"type": "console", "data": {"text": "no-level"}},
+        {"type": "pageerror", "data": {"message": "boom"}},
+        {"type": "navigation", "data": {"url": "https://example.com"}},
+    ]
+    result = _exclude_console_levels(events, {"warning", "error"})
+    texts = [e["data"].get("text") or e["data"].get("message") or e["type"] for e in result]
+    assert "w" not in texts
+    assert "e" not in texts
+    assert "l" in texts
+    assert "no-level" in texts
+    assert "boom" in texts  # pageerror untouched
+    assert "navigation" in texts  # navigation untouched
+
+    # Empty set filters nothing.
+    assert len(_exclude_console_levels(events, set())) == len(events)
 
 
 def test_parse_exclude() -> None:

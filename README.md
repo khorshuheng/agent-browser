@@ -434,6 +434,13 @@ Both modes accept `?types=` and `?exclude_url=` filters. Use
 `?exclude_console_level=warning,debug` to drop console events at specific
 levels (comma-separated; only affects `console` events, not `pageerror`).
 
+`exclude_url` and `exclude_console_level` can also be set server-wide via
+`--exclude-url` / `--exclude-console-level`, the `AGENT_BROWSER_EXCLUDE_URL` /
+`AGENT_BROWSER_EXCLUDE_CONSOLE_LEVEL` env vars, or `exclude_url_patterns` /
+`exclude_console_levels` under `[server]` in the TOML config. A per-request
+query param overrides the server-wide value. Server-wide filters also apply
+to batch/act result deltas.
+
 ## Profile and identity
 
 Applies to the `camoufox` backend; with `cdp` the browser is Chrome and the
@@ -534,6 +541,12 @@ agent-browser [options]
   --rotate-fingerprint  Draw and store a new identity
   --arg <flag>          Extra browser argument (repeatable)
   --settle-ms <n>       Default settle budget after mutating actions (250)
+  --exclude-url <list>  Comma-separated URL substrings; matching network
+                        events are dropped from streams and batch deltas
+  --exclude-console-level <list>
+                        Comma-separated console levels (e.g. warning,debug);
+                        matching console events are dropped from streams and
+                        batch deltas
   --dialog-timeout <ms> Auto-dismiss JS dialogs after this (30000; 0 = never)
   --debug               Include stack traces in error responses
   --print-config        Print the resolved configuration as TOML and exit
@@ -542,7 +555,8 @@ agent-browser [options]
 
 Environment: `AGENT_BROWSER_BACKEND`, `AGENT_BROWSER_HOST`, `AGENT_BROWSER_PORT`,
 `AGENT_BROWSER_SETTLE_MS`, `AGENT_BROWSER_PROFILE`, `AGENT_BROWSER_OS`,
-`AGENT_BROWSER_HEADLESS` (`1`/`true`/`virtual`), `AGENT_BROWSER_CDP_URL`.
+`AGENT_BROWSER_HEADLESS` (`1`/`true`/`virtual`), `AGENT_BROWSER_CDP_URL`,
+`AGENT_BROWSER_EXCLUDE_URL`, `AGENT_BROWSER_EXCLUDE_CONSOLE_LEVEL`.
 
 ## Configuration
 

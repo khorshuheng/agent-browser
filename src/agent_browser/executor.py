@@ -41,10 +41,14 @@ class Executor:
         default_settle_ms: int = 250,
         max_settle_ms: int = 5000,
         exclude_url_patterns: list[str] | None = None,
+        exclude_console_levels: list[str] | None = None,
     ) -> None:
         self.default_settle_ms = default_settle_ms
         self.max_settle_ms = max_settle_ms
         self.exclude_url_patterns = exclude_url_patterns
+        self.exclude_console_levels = (
+            set(exclude_console_levels) if exclude_console_levels else None
+        )
 
     async def run(
         self,
@@ -134,6 +138,8 @@ class Executor:
             events = _for_tab(events, tab)
             if self.exclude_url_patterns:
                 events = _exclude_urls(events, self.exclude_url_patterns)
+            if self.exclude_console_levels:
+                events = _exclude_console_levels(events, self.exclude_console_levels)
 
             entry: dict[str, Any] = {
                 "i": index,
@@ -266,6 +272,15 @@ def _exclude_urls(events: list[Event], patterns: list[str]) -> list[Event]:
             event["type"] in ("request", "response", "requestfailed")
             and any(p in (event["data"].get("url") or "") for p in patterns)
         )
+    ]
+
+
+def _exclude_console_levels(events: list[Event], levels: set[str]) -> list[Event]:
+    """Drop console events whose level is in the excluded set."""
+    return [
+        event
+        for event in events
+        if not (event["type"] == "console" and (event["data"].get("level") or "") in levels)
     ]
 
 

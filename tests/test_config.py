@@ -339,3 +339,35 @@ def test_exclude_url_patterns_empty_string_becomes_none() -> None:
 def test_exclude_url_patterns_rejects_non_list() -> None:
     with pytest.raises(ValueError, match="exclude_url_patterns"):
         build_options({"server": {"exclude_url_patterns": 42}})
+
+
+def test_exclude_console_levels_from_toml() -> None:
+    options = build_options({"server": {"exclude_console_levels": ["warning", "debug"]}})
+    assert options.exclude_console_levels == ["warning", "debug"]
+
+
+def test_exclude_console_levels_from_env_comma_separated() -> None:
+    layer = env_layer({"AGENT_BROWSER_EXCLUDE_CONSOLE_LEVEL": "warning, debug"})
+    assert layer == {"server": {"exclude_console_levels": "warning, debug"}}
+    options = build_options(layer)
+    assert options.exclude_console_levels == ["warning", "debug"]
+
+
+def test_exclude_console_levels_from_cli_flag() -> None:
+    layer = cli_layer(_parse("--exclude-console-level", "warning,debug"))
+    assert layer == {"server": {"exclude_console_levels": ["warning", "debug"]}}
+
+
+def test_exclude_console_levels_default_is_none() -> None:
+    options = build_options({})
+    assert options.exclude_console_levels is None
+
+
+def test_exclude_console_levels_empty_string_becomes_none() -> None:
+    options = build_options({"server": {"exclude_console_levels": ""}})
+    assert options.exclude_console_levels is None
+
+
+def test_exclude_console_levels_rejects_non_list() -> None:
+    with pytest.raises(ValueError, match="exclude_console_levels"):
+        build_options({"server": {"exclude_console_levels": 42}})

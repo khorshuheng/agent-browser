@@ -192,6 +192,7 @@ def create_app(options: ServerOptions | None = None) -> FastAPI:
     executor = Executor(
         default_settle_ms=options.settle_ms,
         exclude_url_patterns=options.exclude_url_patterns,
+        exclude_console_levels=options.exclude_console_levels,
     )
     artifacts = ArtifactStore(options.artifact_ttl_s)
     share_proxy = None
@@ -508,7 +509,7 @@ def create_app(options: ServerOptions | None = None) -> FastAPI:
         tab = await manager.ensure_tab(tab_id)
         wanted = _types(q.types)
         exclude = _parse_exclude(q.exclude_url) or options.exclude_url_patterns
-        no_console = _levels(q.exclude_console_level)
+        no_console = _levels(q.exclude_console_level) or _level_set(options.exclude_console_levels)
 
         if q.tail is not None or q.cursor is None:
             # Tail mode: the most recent events, newest first. This is the
@@ -548,6 +549,7 @@ def create_app(options: ServerOptions | None = None) -> FastAPI:
     ) -> EventSourceResponse:
         tab = await manager.ensure_tab(tab_id)
         exclude = _parse_exclude(q.exclude_url) or options.exclude_url_patterns
+        no_console = _levels(q.exclude_console_level) or _level_set(options.exclude_console_levels)
         return EventSourceResponse(
             _event_stream(
                 manager.events,
@@ -556,7 +558,7 @@ def create_app(options: ServerOptions | None = None) -> FastAPI:
                 _types(q.types),
                 exclude,
                 tail=q.tail,
-                exclude_console_levels=_levels(q.exclude_console_level),
+                exclude_console_levels=no_console,
             ),
             ping=15,
         )
@@ -566,6 +568,7 @@ def create_app(options: ServerOptions | None = None) -> FastAPI:
         q: EventsQuery = Depends(strict_query(EventsQuery)),
     ) -> EventSourceResponse:
         exclude = _parse_exclude(q.exclude_url) or options.exclude_url_patterns
+        no_console = _levels(q.exclude_console_level) or _level_set(options.exclude_console_levels)
         return EventSourceResponse(
             _event_stream(
                 manager.events,
@@ -574,7 +577,7 @@ def create_app(options: ServerOptions | None = None) -> FastAPI:
                 _types(q.types),
                 exclude,
                 tail=q.tail,
-                exclude_console_levels=_levels(q.exclude_console_level),
+                exclude_console_levels=no_console,
             ),
             ping=15,
         )
@@ -621,6 +624,11 @@ def _types(raw: str | None) -> set[str] | None:
 def _levels(raw: str | None) -> set[str] | None:
     """Parse a comma-separated list of console levels to exclude."""
     return _types(raw)
+
+
+def _level_set(levels: list[str] | None) -> set[str] | None:
+    """Convert a config-list of console levels to a set for _matches."""
+    return set(levels) if levels else None
 
 
 def _parse_exclude(raw: str | None) -> list[str] | None:
