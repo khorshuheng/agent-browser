@@ -161,6 +161,39 @@ async def _get_version(ws: Any, message_id: int = 1) -> dict[str, Any]:
 # -- unit lane: scripted fake Chrome -----------------------------------------
 
 
+def test_hot_path_skips_parsing_common_frames(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The per-frame pre-filters keep common traffic out of json.loads."""
+    import agent_browser.cdp_share as share_module
+
+    real_loads = json.loads
+    parsed: list[Any] = []
+
+    def counting_loads(frame: Any) -> Any:
+        parsed.append(frame)
+        return real_loads(frame)
+
+    monkeypatch.setattr(share_module.json, "loads", counting_loads)
+    proxy = CdpShareProxy("http://127.0.0.1:1", port=0)
+
+    # Common traffic needs no bookkeeping, so it is never parsed.
+    assert proxy._track_upstream_frame('{"method":"Page.frameNavigated","params":{}}') is False
+    assert proxy._track_upstream_frame('{"id":7,"result":{"data":"..."}}') is False
+    proxy._track_downstream_frame('{"id":3,"method":"Runtime.evaluate","params":{}}')
+    proxy._track_downstream_frame('{"id":4,"method":"Target.setAutoAttach","params":{}}')
+    assert parsed == []
+
+    # Frames that carry bookkeeping still get parsed and handled.
+    assert proxy._track_upstream_frame('{"id":1000000000,"result":{}}') is True
+    proxy._track_upstream_frame('{"method":"Target.attachedToTarget","params":{"sessionId":"S9"}}')
+    assert "S9" in proxy._live_sessions
+    proxy._track_downstream_frame('{"id":5,"method":"Target.attachToTarget","params":{}}')
+    assert 5 in proxy._attach_ids
+    # Binary frames bypass the pre-filter and are parsed as before.
+    proxy._track_upstream_frame(b'{"method":"Target.attachedToTarget","params":{"sessionId":"SB"}}')
+    assert "SB" in proxy._live_sessions
+    assert len(parsed) == 4
+
+
 async def test_reconnect_reuses_one_upstream_connection() -> None:
     fake = FakeChrome()
     async with _run_uvicorn(fake.app) as (base_url, port):

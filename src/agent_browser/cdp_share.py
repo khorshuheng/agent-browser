@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from typing import Any
 
@@ -47,6 +48,19 @@ CLEANUP_TIMEOUT_S = 5.0
 #: range are consumed by the proxy and never forwarded downstream. CDP clients
 #: (Playwright, DevTools) use small incremental ids.
 PROXY_ID_BASE = 1_000_000_000
+
+#: Pre-filters for the per-frame bookkeeping below. Every frame used to be
+#: JSON-parsed in both directions; these patterns let the common case —
+#: page-domain events and commands, small-id responses — skip parsing
+#: entirely, which matters for large frames (screenshots, snapshots).
+#: A frame that needs bookkeeping always matches one of them:
+#: upstream — a ``Target.*`` event (session attach/detach) or a 10-digit
+#: response id (proxy calls use ids >= PROXY_ID_BASE; client ids never
+#: reach ten digits); downstream — the two ``Target`` methods whose
+#: sessions we track. False positives only cost a parse; the patterns
+#: have no false negatives for the frames that matter.
+_UPSTREAM_TRACK_RE = re.compile(r'"Target\.|"id":\s*\d{10}')
+_DOWNSTREAM_TRACK_RE = re.compile(r'"Target\.(?:at|de)')
 
 
 class CdpShareProxy:
@@ -315,6 +329,8 @@ class CdpShareProxy:
 
     def _track_downstream_frame(self, frame: Any) -> None:
         """Watch client commands so sessions can be cleaned up on disconnect."""
+        if isinstance(frame, str) and not _DOWNSTREAM_TRACK_RE.search(frame):
+            return
         try:
             message = json.loads(frame)
         except (ValueError, TypeError):
@@ -331,6 +347,8 @@ class CdpShareProxy:
 
     def _track_upstream_frame(self, frame: Any) -> bool:
         """Track sessions; return True when the proxy consumed the frame."""
+        if isinstance(frame, str) and not self._attach_ids and not _UPSTREAM_TRACK_RE.search(frame):
+            return False
         try:
             message = json.loads(frame)
         except (ValueError, TypeError):
