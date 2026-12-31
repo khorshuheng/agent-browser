@@ -103,6 +103,11 @@ class SnapshotQuery(BaseModel):
     maxNodes: int = Field(default=250, ge=1, le=2000)
     scope: str | None = None
     includeText: bool = True
+    roles: str | None = None
+    nameContains: str | None = None
+    textContains: str | None = None
+    attr: str | None = None
+    afterRef: str | None = None
 
 
 class EventsJsonQuery(BaseModel):
@@ -424,7 +429,16 @@ def create_app(options: ServerOptions | None = None) -> FastAPI:
         tab = await manager.ensure_tab(tab_id)
         async with tab.lock:
             return await tab.snapshot(
-                {"maxNodes": q.maxNodes, "scope": q.scope, "includeText": q.includeText}
+                {
+                    "maxNodes": q.maxNodes,
+                    "scope": q.scope,
+                    "includeText": q.includeText,
+                    "roles": q.roles,
+                    "nameContains": q.nameContains,
+                    "textContains": q.textContains,
+                    "attr": q.attr,
+                    "afterRef": q.afterRef,
+                }
             )
 
     @app.get("/tabs/{tab_id}/challenge")

@@ -1016,6 +1016,11 @@ async def snapshot(tab: Tab, params: dict[str, Any]) -> dict[str, Any]:
             "maxNodes": params.get("maxNodes", 250),
             "includeText": params.get("includeText", True),
             "scope": params.get("scope"),
+            "roles": params.get("roles"),
+            "nameContains": params.get("nameContains"),
+            "textContains": params.get("textContains"),
+            "attr": params.get("attr"),
+            "afterRef": params.get("afterRef"),
             "timeoutMs": _timeout(params),
         }
     )
@@ -1139,7 +1144,7 @@ ACTION_DESCRIPTIONS: dict[str, str] = {
     "evaluate": "Evaluate a JS expression in the page and return its value.",
     "getText": "Read innerText from a ref/selector.",
     "getHtml": "Read innerHTML (or the whole page when no target is given).",
-    "snapshot": "Return a compact snapshot as the action result.",
+    "snapshot": "Return a compact snapshot as the action result. Supports filters: roles, nameContains, textContains, attr, afterRef.",
     "extract": "Extract compact rows from repeated elements using a selector and field map.",
     "closeOverlays": "Close visible cookie/login/dialog overlays (acceptCookies optional).",
     "clickAt": "Click viewport coordinates (x, y); useful for canvas and iframe widgets.",

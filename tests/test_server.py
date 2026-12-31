@@ -97,6 +97,110 @@ async def test_navigate_and_snapshot(client: httpx.AsyncClient, web_server: str)
     assert find(snap, role="button", name="Create account")
 
 
+async def test_snapshot_filter_by_roles(client: httpx.AsyncClient, web_server: str) -> None:
+    await act(client, action="navigate", url=web(web_server, "form.html"))
+
+    # Only buttons
+    snap = await snapshot(client, roles="button")
+    roles_found = {node["role"] for node in snap["nodes"]}
+    assert roles_found == {"button"}, f"expected only buttons, got {roles_found}"
+    assert find(snap, role="button", name="Create account")
+    assert find(snap, role="button", name="Boom")
+
+    # Multiple roles
+    snap = await snapshot(client, roles="button,heading")
+    roles_found = {node["role"] for node in snap["nodes"]}
+    assert roles_found == {"button", "heading"}, f"expected buttons and headings, got {roles_found}"
+
+    # No matches
+    snap = await snapshot(client, roles="slider")
+    assert len(snap["nodes"]) == 0
+
+
+async def test_snapshot_filter_by_name_contains(client: httpx.AsyncClient, web_server: str) -> None:
+    await act(client, action="navigate", url=web(web_server, "form.html"))
+
+    snap = await snapshot(client, nameContains="create")
+    assert len(snap["nodes"]) >= 1
+    for node in snap["nodes"]:
+        assert "create" in (node.get("name") or "").lower(), f"node {node} should match 'create'"
+    assert find(snap, role="button", name="Create account")
+
+    # Case insensitive
+    snap = await snapshot(client, nameContains="CREATE")
+    assert find(snap, role="button", name="Create account")
+
+    # No matches
+    snap = await snapshot(client, nameContains="nonexistent")
+    assert len(snap["nodes"]) == 0
+
+
+async def test_snapshot_filter_by_text_contains(client: httpx.AsyncClient, web_server: str) -> None:
+    await act(client, action="navigate", url=web(web_server, "list.html"))
+
+    snap = await snapshot(client, textContains="alpha")
+    names = [node.get("name", "") for node in snap["nodes"]]
+    assert any("Alpha" in n for n in names), f"expected Alpha in {names}"
+
+    # "Details" appears as link text
+    snap = await snapshot(client, textContains="details")
+    assert len(snap["nodes"]) >= 1
+    assert any(node.get("role") == "link" for node in snap["nodes"])
+
+    # No matches
+    snap = await snapshot(client, textContains="nonexistent")
+    assert len(snap["nodes"]) == 0
+
+
+async def test_snapshot_filter_by_attr(client: httpx.AsyncClient, web_server: str) -> None:
+    await act(client, action="navigate", url=web(web_server, "list.html"))
+
+    # Filter by attribute presence: links have href
+    snap = await snapshot(client, attr="href")
+    assert len(snap["nodes"]) >= 1
+    assert all(node.get("role") == "link" for node in snap["nodes"])
+
+    # Filter by attribute value
+    snap = await snapshot(client, attr="href=/alpha")
+    assert len(snap["nodes"]) >= 1
+    assert any(node.get("href") == "/alpha" for node in snap["nodes"])
+
+    # No matches
+    snap = await snapshot(client, attr="href=/nonexistent")
+    assert len(snap["nodes"]) == 0
+
+
+async def test_snapshot_filter_by_after_ref(client: httpx.AsyncClient, web_server: str) -> None:
+    await act(client, action="navigate", url=web(web_server, "form.html"))
+
+    # Get full snapshot to find a ref
+    full = await snapshot(client)
+    assert len(full["nodes"]) >= 3
+    mid_ref = full["nodes"][1]["ref"]  # e.g. "e2"
+
+    # Get nodes after that ref
+    snap = await snapshot(client, afterRef=mid_ref)
+    assert len(snap["nodes"]) >= 1
+    for node in snap["nodes"]:
+        ref_num = int(node["ref"].lstrip("e"))
+        mid_num = int(mid_ref.lstrip("e"))
+        assert ref_num > mid_num, f"ref {node['ref']} should be after {mid_ref}"
+
+
+async def test_snapshot_combined_filters(client: httpx.AsyncClient, web_server: str) -> None:
+    await act(client, action="navigate", url=web(web_server, "form.html"))
+
+    # Roles + nameContains
+    snap = await snapshot(client, roles="button", nameContains="create")
+    assert len(snap["nodes"]) == 1
+    assert snap["nodes"][0]["role"] == "button"
+    assert "create" in snap["nodes"][0].get("name", "").lower()
+
+    # Roles + nameContains with no match
+    snap = await snapshot(client, roles="button", nameContains="nonexistent")
+    assert len(snap["nodes"]) == 0
+
+
 async def test_batch_deltas(client: httpx.AsyncClient, web_server: str) -> None:
     out = await batch(
         client,

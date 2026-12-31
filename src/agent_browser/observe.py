@@ -9,13 +9,63 @@ from __future__ import annotations
 
 REF_ATTR = "data-cf-ref"
 
-# Runs in the main world. Receives {maxNodes, includeText, scope} and returns a
-# compact tree of the parts of the page an agent can act on.
+# Runs in the main world. Receives {maxNodes, includeText, scope, roles,
+# nameContains, textContains, attr, afterRef} and returns a compact tree of
+# the parts of the page an agent can act on.
 SNAPSHOT_JS = r"""
 (opts) => {
-  const { maxNodes = 250, includeText = true, scope = null } = opts || {};
+  const {
+    maxNodes = 250,
+    includeText = true,
+    scope = null,
+    roles = null,
+    nameContains = null,
+    textContains = null,
+    attr = null,
+    afterRef = null,
+  } = opts || {};
   const REF_ATTR = 'data-cf-ref';
   const root = scope ? document.querySelector(scope) : document;
+
+  // Parse content filters once up front.
+  const roleFilter = roles
+    ? new Set(String(roles).split(',').map((r) => r.trim().toLowerCase()).filter(Boolean))
+    : null;
+  const nameNeedle = nameContains ? String(nameContains).toLowerCase() : null;
+  const textNeedle = textContains ? String(textContains).toLowerCase() : null;
+  let attrName = null;
+  let attrValue = null;
+  if (attr) {
+    const eq = String(attr).indexOf('=');
+    if (eq === -1) {
+      attrName = String(attr).trim();
+    } else {
+      attrName = String(attr).slice(0, eq).trim();
+      attrValue = String(attr).slice(eq + 1);
+    }
+  }
+  let afterRefNum = 0;
+  if (afterRef) {
+    const n = Number(String(afterRef).replace(/^e/, ''));
+    if (Number.isFinite(n)) afterRefNum = n;
+  }
+
+  const matchesFilters = (el, role, name, text) => {
+    if (roleFilter && !roleFilter.has(role.toLowerCase())) return false;
+    if (nameNeedle && !(name || '').toLowerCase().includes(nameNeedle)) return false;
+    if (textNeedle && !(text || '').toLowerCase().includes(textNeedle)) return false;
+    if (attrName) {
+      const v = el.getAttribute(attrName);
+      if (v === null) return false;
+      if (attrValue !== null && v !== attrValue) return false;
+    }
+    if (afterRefNum > 0) {
+      const ref = el.getAttribute(REF_ATTR);
+      const n = ref ? Number(ref.replace(/^e/, '')) : 0;
+      if (!Number.isFinite(n) || n <= afterRefNum) return false;
+    }
+    return true;
+  };
 
   const isVisible = (el) => {
     if (el.hasAttribute('hidden')) return false;
@@ -130,8 +180,32 @@ SNAPSHOT_JS = r"""
         truncated = true;
         return;
       }
-      const entry = tag(el, role);
+      // Compute name and text up front so filters can inspect them.
       const name = accessibleName(el);
+      let text = '';
+      if (includeText && !name) {
+        const direct = Array.from(el.childNodes)
+          .filter((n) => n.nodeType === 3)
+          .map((n) => n.textContent)
+          .join(' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+        if (direct) text = direct.slice(0, 160);
+      }
+      // Also gather full textContent for textContains filtering when the
+      // element has a name (so text filter still works on named elements).
+      const fullText = textNeedle
+        ? (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 500)
+        : text;
+
+      if (!matchesFilters(el, role, name, fullText || text)) {
+        // Filtered out, but still recurse into children.
+        for (const child of el.children) visit(child);
+        if (el.shadowRoot) for (const child of el.shadowRoot.children) visit(child);
+        return;
+      }
+
+      const entry = tag(el, role);
       if (name) entry.name = name;
       if (role === 'textbox' || role === 'searchbox' || role === 'combobox') {
         const value = 'value' in el ? el.value : '';
@@ -150,15 +224,7 @@ SNAPSHOT_JS = r"""
       }
       if (role === 'heading') entry.level = Number(el.tagName.slice(1)) || undefined;
       if (el.disabled || el.getAttribute('aria-disabled') === 'true') entry.disabled = true;
-      if (includeText && !name) {
-        const direct = Array.from(el.childNodes)
-          .filter((n) => n.nodeType === 3)
-          .map((n) => n.textContent)
-          .join(' ')
-          .replace(/\s+/g, ' ')
-          .trim();
-        if (direct) entry.text = direct.slice(0, 160);
-      }
+      if (text) entry.text = text;
       counts[role] = (counts[role] || 0) + 1;
     }
     for (const child of el.children) visit(child);
