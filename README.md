@@ -129,6 +129,8 @@ Each result looks like:
 
 `observe` controls the trailing snapshot: `"auto"` (only after a page-changing
 step), `"always"`, `"never"`, or `"full"` (also include every raw event).
+Pass `"format": "compact"` to skip both the snapshot and event summaries —
+just the raw per-action results.
 
 ### Linux and no display
 
@@ -301,6 +303,11 @@ Malformed requests, unknown tabs and invalid bodies use 4xx. Two knobs keep the
 payload small: `events` (`none` | `summary` | `full`, default `summary`) and
 `observe` (`auto` | `always` | `never` | `full`). Event highlights are clipped
 to ~200 characters so one tracker URL cannot dominate the response.
+
+For the smallest possible payload, pass `"format": "compact"` on `act` or
+`batch`. It is a single opt-in switch that forces `observe: "never"` and
+`events: "none"` — no trailing snapshot, no per-command event summaries, just
+the raw per-action results. It overrides whatever `observe`/`events` say.
 
 A closed browser is the one failure worth special-casing: it returns HTTP 503
 with `code: "browser_closed"`, `retryable: true`, and a hint pointing at

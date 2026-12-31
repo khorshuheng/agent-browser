@@ -848,6 +848,66 @@ async def test_new_tab_and_close(client: httpx.AsyncClient, web_server: str) -> 
     assert all(tab["id"] != tab_id for tab in (await client.get("/tabs")).json()["tabs"])
 
 
+async def test_compact_format_on_act(client: httpx.AsyncClient, web_server: str) -> None:
+    """format=compact on act suppresses both snapshot and events."""
+    out = await act(
+        client,
+        action="navigate",
+        url=web(web_server, "form.html"),
+        format="compact",
+    )
+    assert out["ok"] is True, out
+    assert out["result"]["status"] == 200
+    assert "snapshot" not in out, "compact must not include a snapshot"
+    assert "events" not in out, "compact must not include event summaries"
+
+
+async def test_compact_format_on_batch(client: httpx.AsyncClient, web_server: str) -> None:
+    """format=compact on batch suppresses snapshot and per-command events."""
+    out = await batch(
+        client,
+        [
+            {"action": "navigate", "url": web(web_server, "form.html")},
+            {"action": "fill", "selector": "#email", "value": "agent@example.com"},
+            {"action": "click", "selector": "#submit"},
+        ],
+        format="compact",
+    )
+    assert all(r["ok"] for r in out["results"]), out
+    assert "snapshot" not in out, "compact must not include a snapshot"
+    for result in out["results"]:
+        assert "events" not in result, f"compact must suppress events on {result['action']}"
+    # Results themselves are still present.
+    assert out["results"][1]["result"]["value"] == "agent@example.com"
+
+
+async def test_compact_format_overrides_explicit_observe_and_events(
+    client: httpx.AsyncClient, web_server: str
+) -> None:
+    """format=compact wins even when observe/events ask for the full payload."""
+    out = await batch(
+        client,
+        [{"action": "navigate", "url": web(web_server, "form.html")}],
+        observe="full",
+        events="full",
+        format="compact",
+    )
+    assert out["results"][0]["ok"] is True, out
+    assert "snapshot" not in out
+    assert "events" not in out["results"][0]
+
+
+async def test_default_format_unchanged(client: httpx.AsyncClient, web_server: str) -> None:
+    """Without format=compact the response keeps its snapshot and events."""
+    out = await batch(
+        client,
+        [{"action": "navigate", "url": web(web_server, "form.html")}],
+        observe="auto",
+    )
+    assert out["results"][0]["ok"] is True, out
+    assert "snapshot" in out, "observe=auto after navigate should include a snapshot"
+
+
 async def test_stop_on_error(client: httpx.AsyncClient, web_server: str) -> None:
     commands = [
         {"action": "notARealAction"},

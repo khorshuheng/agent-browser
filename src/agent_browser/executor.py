@@ -32,6 +32,7 @@ CHANGE_ACTIONS = {
 }
 OBSERVE_MODES = {"auto", "always", "never", "full"}
 EVENT_MODES = {"none", "summary", "full"}
+FORMAT_MODES = {"default", "compact"}
 
 
 class Executor:
@@ -57,10 +58,16 @@ class Executor:
         *,
         observe: str = "auto",
         events_mode: str = "summary",
+        format: str = "default",
         settle_ms: int | None = None,
         stop_on_error: bool = False,
         timeout_ms: int = 30_000,
     ) -> dict[str, Any]:
+        if format not in FORMAT_MODES:
+            format = "default"
+        if format == "compact":
+            observe = "never"
+            events_mode = "none"
         if observe not in OBSERVE_MODES:
             observe = "auto"
         if events_mode not in EVENT_MODES:

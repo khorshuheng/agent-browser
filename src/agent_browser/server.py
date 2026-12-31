@@ -68,6 +68,7 @@ class BatchRequest(BaseModel):
     commands: list[dict[str, Any]]
     observe: str = "auto"
     events: str = "summary"
+    format: str = "default"
     settle_ms: int | None = Field(default=None, alias="settleMs")
     stop_on_error: bool = Field(default=False, alias="stopOnError")
     timeout_ms: int = Field(default=30_000, alias="timeoutMs")
@@ -467,6 +468,7 @@ def create_app(options: ServerOptions | None = None) -> FastAPI:
                 [body],
                 observe=str(body.get("observe") or "auto"),
                 events_mode=str(body.get("events") or "summary"),
+                format=str(body.get("format") or "default"),
                 settle_ms=_optional_int(body.get("settleMs")),
                 stop_on_error=True,
             )
@@ -497,6 +499,7 @@ def create_app(options: ServerOptions | None = None) -> FastAPI:
                 body.commands,
                 observe=body.observe,
                 events_mode=body.events,
+                format=body.format,
                 settle_ms=body.settle_ms,
                 stop_on_error=body.stop_on_error,
                 timeout_ms=body.timeout_ms,
