@@ -14,7 +14,7 @@ Every layer is a nested mapping in the same shape::
         "backend": "camoufox" | "cdp",
         "server":   {"host": ..., "http_port": ..., ...},   # common
         "camoufox": {"profile": ..., "headless": ..., ...},  # camoufox backend only
-        "cdp":      {"cdp_url": ...},                        # cdp backend only
+        "cdp":      {"cdp_url": ..., "share": ..., "share_port": ...},  # cdp backend only
     }
 
 The TOML file uses exactly this shape: a top-level ``backend`` key plus
@@ -41,6 +41,7 @@ Backend = Literal["camoufox", "cdp"]
 
 DEFAULT_PROFILE = Path.home() / ".agent-browser" / "profile"
 DEFAULT_CDP_URL = "http://127.0.0.1:9222"
+DEFAULT_CDP_SHARE_PORT = 9333
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_HTTP_PORT = 8787
 DEFAULT_SETTLE_MS = 250
@@ -66,6 +67,8 @@ ENV_MAP: dict[str, tuple[str, ...]] = {
     "AGENT_BROWSER_OS": ("camoufox", "os"),
     "AGENT_BROWSER_HEADLESS": ("camoufox", "headless"),
     "AGENT_BROWSER_CDP_URL": ("cdp", "cdp_url"),
+    "AGENT_BROWSER_CDP_SHARE": ("cdp", "share"),
+    "AGENT_BROWSER_CDP_SHARE_PORT": ("cdp", "share_port"),
 }
 
 Layer = dict[str, Any]
@@ -156,6 +159,12 @@ class CdpOptions:
     """
 
     cdp_url: str = DEFAULT_CDP_URL
+    #: Hold one approved upstream CDP websocket and re-serve it locally, so
+    #: re-attaches do not re-trigger Chrome M144+'s per-connection
+    #: "Allow remote debugging?" consent dialog.
+    share: bool = False
+    #: Local port the share proxy listens on (loopback only).
+    share_port: int = DEFAULT_CDP_SHARE_PORT
 
 
 @dataclass
@@ -239,15 +248,16 @@ def _coerce_env(name: str, raw: str) -> Any:
             return int(raw)
         except ValueError:
             raise ValueError(f"{name}: expected an integer, got {raw!r}") from None
-    if name.endswith("_HEADLESS"):
+    if name.endswith("_HEADLESS") or name.endswith("_SHARE"):
         lowered = raw.strip().lower()
         if lowered in ("1", "true", "yes", "on"):
             return True
         if lowered in ("0", "false", "no", "off"):
             return False
-        if lowered == "virtual":
+        if lowered == "virtual" and name.endswith("_HEADLESS"):
             return "virtual"
-        raise ValueError(f"{name}: expected a boolean or 'virtual', got {raw!r}")
+        expected = "a boolean or 'virtual'" if name.endswith("_HEADLESS") else "a boolean"
+        raise ValueError(f"{name}: expected {expected}, got {raw!r}")
     return raw
 
 
@@ -381,6 +391,10 @@ def build_options(merged: Mapping[str, Any]) -> ServerOptions:
     cdp_values = dict(merged.get("cdp", {}))
     if "cdp_url" in cdp_values:
         cdp_values["cdp_url"] = _expect("cdp", "cdp_url", cdp_values["cdp_url"], str)
+    if "share" in cdp_values:
+        cdp_values["share"] = _expect("cdp", "share", cdp_values["share"], bool)
+    if "share_port" in cdp_values:
+        cdp_values["share_port"] = _expect("cdp", "share_port", cdp_values["share_port"], int)
 
     browser = BrowserOptions(
         backend=backend,  # type: ignore[arg-type]

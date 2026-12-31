@@ -269,3 +269,41 @@ def test_resolve_options_headless_virtual_exclusive(
     monkeypatch.chdir(tmp_path)
     with pytest.raises(SystemExit, match="mutually exclusive"):
         resolve_options(_parse("--headless", "--virtual-display"))
+
+
+def test_env_layer_cdp_share() -> None:
+    layer = env_layer(
+        {"AGENT_BROWSER_CDP_SHARE": "true", "AGENT_BROWSER_CDP_SHARE_PORT": "9444"}
+    )
+    assert layer == {"cdp": {"share": True, "share_port": 9444}}
+
+
+def test_env_layer_rejects_bad_share() -> None:
+    with pytest.raises(ValueError, match="AGENT_BROWSER_CDP_SHARE"):
+        env_layer({"AGENT_BROWSER_CDP_SHARE": "maybe"})
+
+
+def test_cli_layer_cdp_share_flags() -> None:
+    layer = cli_layer(_parse("--backend", "cdp", "--cdp-share", "--cdp-share-port", "9444"))
+    assert layer == {"backend": "cdp", "cdp": {"share": True, "share_port": 9444}}
+    assert cli_layer(_parse("--backend", "cdp")) == {"backend": "cdp"}
+
+
+def test_build_options_cdp_share() -> None:
+    options = build_options({"backend": "cdp", "cdp": {"share": True, "share_port": 9444}})
+    assert options.browser.cdp.share is True
+    assert options.browser.cdp.share_port == 9444
+    defaults = build_options({"backend": "cdp"})
+    assert defaults.browser.cdp.share is False
+
+
+def test_build_options_rejects_bad_share_types() -> None:
+    with pytest.raises(ValueError, match="share"):
+        build_options({"backend": "cdp", "cdp": {"share": "yes"}})
+    with pytest.raises(ValueError, match="share_port"):
+        build_options({"backend": "cdp", "cdp": {"share_port": True}})
+
+
+def test_applicability_rejects_cdp_share_under_camoufox() -> None:
+    with pytest.raises(ValueError, match="cdp"):
+        check_applicability("camoufox", ("command line", {"cdp": {"share": True}}))

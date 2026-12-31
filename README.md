@@ -86,6 +86,8 @@ Attach to a Chrome you already run (CDP backend):
 # so give it a dedicated data dir:
 google-chrome --remote-debugging-port=9222 --user-data-dir="$HOME/.chrome-agent" &
 uv run agent-browser --backend cdp --cdp-url http://127.0.0.1:9222
+# add --cdp-share to approve Chrome's per-connection debugging prompt only once
+# per server run (see below)
 ```
 
 See [Backends](#backends) for what changes when the server does not own the
@@ -158,6 +160,39 @@ desktop. The user cannot intervene there.
 With `cdp`, the API acts on *your* Chrome: `DELETE /tabs/:id`, dialog
 auto-dismiss and `closeOverlays` affect the tabs you see. `/health` reports
 which backend is live (`browser.backend`, `browser.name`).
+
+### Chrome's per-connection consent prompt (M144+) and `--cdp-share`
+
+Chrome M144+ asks you to approve **every new websocket connection** to the
+remote debugging port ("Allow remote debugging?"), and offers no way to
+remember the choice. A plain `--backend cdp` attach opens a new connection on
+every re-attach — server start, `/browser/restart`, the `/health` recovery — so
+each one means another dialog, and retry loops can stack several.
+
+`--cdp-share` removes the repetition: the server holds **one** upstream CDP
+websocket to Chrome — approved once — and re-serves it on `127.0.0.1:9333`.
+The backend's Playwright driver connects to the proxy instead of to Chrome
+directly, so every re-attach is a new *local* connection that reuses the
+already-approved upstream one:
+
+```bash
+uv run agent-browser --backend cdp --cdp-share
+# approve the Chrome dialog once; re-attaches no longer prompt
+```
+
+- One approval per **server run**: restarting agent-browser — or Chrome
+  itself — needs one new approval; the upstream connection cannot outlive its
+  process.
+- One local client at a time (the backend's driver is the only one); the proxy
+  binds loopback only.
+- When a client disconnects, the proxy detaches its CDP sessions and disables
+  auto-attach, so your Chrome keeps working normally between agent sessions
+  (no tabs left paused on `waitForDebuggerOnStart`).
+- `/health` reports the proxy state under `browser.cdpShare` (`upstream`,
+  `upstreamConnects`, `downstreamConnected`, `liveSessions`).
+- Configuration: `[cdp]` keys `share` and `share_port`, env vars
+  `AGENT_BROWSER_CDP_SHARE` / `AGENT_BROWSER_CDP_SHARE_PORT`, flags
+  `--cdp-share` / `--cdp-share-port`.
 
 ## The captcha / login workflow
 

@@ -14,6 +14,7 @@ import logging
 from playwright.async_api import async_playwright
 
 from ..browser import BrowserHandle, BrowserLaunchError
+from ..cdp_share import APPROVAL_TIMEOUT_S
 from ..config import ServerOptions
 
 log = logging.getLogger(__name__)
@@ -21,14 +22,32 @@ log = logging.getLogger(__name__)
 
 async def launch(options: ServerOptions) -> BrowserHandle:
     """Attach to the Chrome listening on ``options.browser.cdp.cdp_url``."""
-    url = options.browser.cdp.cdp_url
+    cdp = options.browser.cdp
+    if cdp.share:
+        # The share proxy holds one approved upstream websocket to Chrome and
+        # re-serves it locally; connecting through it means re-attaches reuse
+        # that connection instead of triggering Chrome's per-connection
+        # consent prompt. The proxy accepts any websocket path.
+        url = f"ws://127.0.0.1:{cdp.share_port}/devtools/browser"
+        # The upstream connect can wait for the user to approve Chrome's
+        # dialog, so the Playwright timeout must outlast the approval window.
+        timeout: float | None = (APPROVAL_TIMEOUT_S + 30.0) * 1000.0
+    else:
+        url = cdp.cdp_url
+        timeout = None
     playwright = await async_playwright().start()
     try:
-        browser = await playwright.chromium.connect_over_cdp(url)
+        browser = await playwright.chromium.connect_over_cdp(url, timeout=timeout)
     except Exception as error:  # noqa: BLE001 - any failure gets an actionable message
         await playwright.stop()
+        hint = (
+            "  * approve the 'Allow remote debugging?' dialog in the Chrome window, or\n"
+            if cdp.share
+            else ""
+        )
         raise BrowserLaunchError(
-            f"could not attach to Chrome at {url}: {error}\n"
+            f"could not attach to Chrome at {cdp.cdp_url}: {error}\n"
+            f"{hint}"
             "  * start Chrome with --remote-debugging-port=9222, or\n"
             "  * pass --cdp-url if it listens on a different address."
         ) from error

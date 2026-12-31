@@ -10,6 +10,7 @@ from typing import Any
 from playwright.async_api import Page
 
 from .browser import BrowserHandle, BrowserLaunchError, launch
+from .cdp_share import CdpShareProxy
 from .config import ServerOptions
 from .errors import BrowserUnavailable, is_closed_error
 from .events import EventBus
@@ -38,6 +39,8 @@ class Manager:
         self._start_lock = asyncio.Lock()
         self._adopt_lock = asyncio.Lock()
         self._tasks: set[asyncio.Task[Any]] = set()
+        #: Set by the app when the cdp backend runs with share mode enabled.
+        self.cdp_share: CdpShareProxy | None = None
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -339,6 +342,8 @@ class Manager:
             )
         else:
             browser_info["cdpUrl"] = self.options.browser.cdp.cdp_url
+            if self.cdp_share is not None:
+                browser_info["cdpShare"] = self.cdp_share.status()
         body: dict[str, Any] = {
             "ok": True,
             "browser": browser_info,

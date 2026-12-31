@@ -68,6 +68,22 @@ def build_parser() -> argparse.ArgumentParser:
         default=argparse.SUPPRESS,
         help="CDP endpoint of the Chrome to attach to (backend=cdp only)",
     )
+    parser.add_argument(
+        "--cdp-share",
+        action="store_true",
+        help=(
+            "hold one approved CDP websocket to Chrome and re-serve it locally, so "
+            "re-attaches do not re-trigger Chrome M144+'s per-connection "
+            "'Allow remote debugging?' prompt (backend=cdp only)"
+        ),
+    )
+    parser.add_argument(
+        "--cdp-share-port",
+        type=int,
+        default=argparse.SUPPRESS,
+        metavar="PORT",
+        help="local port for --cdp-share (default 9333; backend=cdp only)",
+    )
     parser.add_argument("--http-port", type=int, default=argparse.SUPPRESS)
     parser.add_argument("--host", default=argparse.SUPPRESS)
     parser.add_argument(
@@ -208,6 +224,10 @@ def cli_layer(args: argparse.Namespace) -> Layer:
         put(None, "backend", passed["backend"])
     if "cdp_url" in passed:
         put("cdp", "cdp_url", passed["cdp_url"])
+    if passed.get("cdp_share"):
+        put("cdp", "share", True)
+    if "cdp_share_port" in passed:
+        put("cdp", "share_port", passed["cdp_share_port"])
     if "http_port" in passed:
         put("server", "http_port", passed["http_port"])
     if "host" in passed:
@@ -361,7 +381,13 @@ def main(argv: list[str] | None = None) -> int:
         if camoufox.headless is False:
             print("the browser window is visible; the user can take over for captchas and logins")
     else:
-        print(f"attaching to Chrome at {options.browser.cdp.cdp_url} (backend=cdp)")
+        cdp = options.browser.cdp
+        print(f"attaching to Chrome at {cdp.cdp_url} (backend=cdp)")
+        if cdp.share:
+            print(
+                f"cdp-share: one approved upstream connection, re-served on "
+                f"127.0.0.1:{cdp.share_port} — approve Chrome's prompt once"
+            )
         print("this server does not own that browser; stopping it detaches without closing Chrome")
     sys.stdout.flush()
 

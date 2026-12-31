@@ -127,9 +127,31 @@ def create_app(options: ServerOptions | None = None) -> FastAPI:
     manager = Manager(options)
     executor = Executor(default_settle_ms=options.settle_ms)
     artifacts = ArtifactStore(options.artifact_ttl_s)
+    share_proxy = None
+    if options.browser.backend == "cdp" and options.browser.cdp.share:
+        from .cdp_share import CdpShareProxy
+
+        share_proxy = CdpShareProxy(
+            options.browser.cdp.cdp_url, port=options.browser.cdp.share_port
+        )
+        manager.cdp_share = share_proxy
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        if share_proxy is not None:
+            # The proxy needs its own listener before the browser attaches:
+            # uvicorn only serves this app once the lifespan yields.
+            try:
+                await share_proxy.start()
+            except OSError as error:
+                raise RuntimeError(
+                    f"cannot start the CDP share proxy on port "
+                    f"{options.browser.cdp.share_port}: {error}\n"
+                    "  * pass --cdp-share-port to use a different port, or drop --cdp-share"
+                ) from error
+            # Port 0 means "pick a free one"; the backend reads the port from
+            # the options when it attaches, so write the bound port back.
+            options.browser.cdp.share_port = share_proxy.port
         try:
             await manager.start()
         except Exception as error:  # noqa: BLE001 - /health can still explain the failure
@@ -142,6 +164,8 @@ def create_app(options: ServerOptions | None = None) -> FastAPI:
         finally:
             gc_task.cancel()
             await manager.close()
+            if share_proxy is not None:
+                await share_proxy.stop()
 
     app = FastAPI(
         title="agent-browser",
@@ -158,6 +182,7 @@ def create_app(options: ServerOptions | None = None) -> FastAPI:
     app.state.executor = executor
     app.state.artifacts = artifacts
     app.state.options = options
+    app.state.share_proxy = share_proxy
 
     # -- errors ------------------------------------------------------------
 
