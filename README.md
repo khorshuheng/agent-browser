@@ -253,8 +253,8 @@ dialogs are auto-dismissed after `--dialog-timeout` (default 30 s, `0` = never).
 | `POST` | `/tabs/:id/batch` | **Run N actions → N deltas** (hot path) |
 | `GET` | `/tabs/:id/dialog` | Pending JavaScript dialog, if any |
 | `POST` | `/tabs/:id/dialog` | Accept/dismiss it |
-| `GET` | `/tabs/:id/events` | SSE stream since `?cursor=`, or last N with `?tail=` |
-| `GET` | `/tabs/:id/events.json` | Poll events: newest-first by default, or since `?cursor=` oldest-first; `?tail=&limit=&types=` |
+| `GET` | `/tabs/:id/events` | SSE stream since `?cursor=`, or last N with `?tail=`; filters: `types`, `exclude_url`, `exclude_console_level` |
+| `GET` | `/tabs/:id/events.json` | Poll events: newest-first by default, or since `?cursor=` oldest-first; `?tail=&limit=&types=&exclude_url=&exclude_console_level=` |
 | `GET` | `/events` | SSE stream across tabs |
 | `GET` | `/artifacts/:id` | Fetch stowed bytes (screenshots) |
 
@@ -430,7 +430,9 @@ Prefer polling? `GET /tabs/:id/events.json` has two modes:
   (chronological), paged by `?limit=`. The response includes
   `"order": "oldest_first"`, the next `cursor`, and a `more` flag.
 
-Both modes accept `?types=` and `?exclude_url=` filters.
+Both modes accept `?types=` and `?exclude_url=` filters. Use
+`?exclude_console_level=warning,debug` to drop console events at specific
+levels (comma-separated; only affects `console` events, not `pageerror`).
 
 ## Profile and identity
 

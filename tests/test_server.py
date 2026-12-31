@@ -336,6 +336,138 @@ async def test_events_sse_tail_replays_only_recent(
     assert texts == ["sse-4", "sse-5"]
 
 
+async def test_exclude_console_level_filters_warnings(
+    client: httpx.AsyncClient, web_server: str
+) -> None:
+    """?exclude_console_level=warning drops warning-level console events."""
+    await act(client, action="navigate", url=web(web_server, "form.html"))
+    await act(
+        client,
+        action="evaluate",
+        expression=(
+            "console.log('info-line'); console.warn('warn-line'); console.error('error-line'); true"
+        ),
+    )
+
+    async def fetch(**params: Any) -> dict[str, Any]:
+        response = await client.get(
+            "/tabs/default/events.json", params={"types": "console", **params}
+        )
+        assert response.status_code == 200
+        return response.json()
+
+    async def has_all_three() -> dict[str, Any] | None:
+        body = await fetch()
+        texts = {e.get("text") for e in body["events"]}
+        return body if {"info-line", "warn-line", "error-line"} <= texts else None
+
+    body = await wait_for(has_all_three)
+    assert body is not None
+
+    # Without the filter, all three levels are present.
+    levels = {e.get("level") for e in body["events"]}
+    assert "warning" in levels
+
+    # With exclude_console_level=warning, warnings are gone but errors remain.
+    filtered = await fetch(exclude_console_level="warning")
+    filtered_texts = {e.get("text") for e in filtered["events"]}
+    assert "warn-line" not in filtered_texts
+    assert "error-line" in filtered_texts
+    assert "info-line" in filtered_texts
+
+
+async def test_exclude_console_level_multiple_levels(
+    client: httpx.AsyncClient, web_server: str
+) -> None:
+    """?exclude_console_level=warning,debug drops both levels."""
+    await act(client, action="navigate", url=web(web_server, "form.html"))
+    await act(
+        client,
+        action="evaluate",
+        expression=(
+            "console.warn('w1'); console.debug('d1'); console.error('e1'); console.log('l1'); true"
+        ),
+    )
+
+    async def has_all() -> dict[str, Any] | None:
+        response = await client.get("/tabs/default/events.json", params={"types": "console"})
+        body = response.json()
+        texts = {e.get("text") for e in body["events"]}
+        return body if {"w1", "d1", "e1", "l1"} <= texts else None
+
+    await wait_for(has_all)
+
+    response = await client.get(
+        "/tabs/default/events.json",
+        params={"types": "console", "exclude_console_level": "warning,debug"},
+    )
+    assert response.status_code == 200
+    texts = {e.get("text") for e in response.json()["events"]}
+    assert "w1" not in texts
+    assert "d1" not in texts
+    assert "e1" in texts
+    assert "l1" in texts
+
+
+async def test_exclude_console_level_does_not_affect_other_types(
+    client: httpx.AsyncClient, web_server: str
+) -> None:
+    """The filter only touches console events; pageerror etc. pass through."""
+    await act(client, action="navigate", url=web(web_server, "form.html"))
+    await act(client, action="click", selector="#boom")
+
+    async def has_pageerror() -> dict[str, Any] | None:
+        response = await client.get(
+            "/tabs/default/events.json",
+            params={"types": "console,pageerror", "exclude_console_level": "warning,error"},
+        )
+        body = response.json()
+        return body if any(e["type"] == "pageerror" for e in body["events"]) else None
+
+    body = await wait_for(has_pageerror)
+    assert body is not None
+    # Pageerror survives even though we excluded console error+warning.
+    assert any(e["type"] == "pageerror" for e in body["events"])
+    # Console errors are filtered out.
+    console_events = [e for e in body["events"] if e["type"] == "console"]
+    assert all(e.get("level") not in ("warning", "error") for e in console_events)
+
+
+async def test_exclude_console_level_works_with_sse(
+    client: httpx.AsyncClient, web_server: str
+) -> None:
+    """SSE streams also honor exclude_console_level."""
+    await act(client, action="navigate", url=web(web_server, "form.html"))
+    await act(
+        client,
+        action="evaluate",
+        expression="console.warn('sse-warn'); console.error('sse-err'); true",
+    )
+
+    async def collect() -> list[dict[str, Any]] | None:
+        seen: list[dict[str, Any]] = []
+        async with client.stream(
+            "GET",
+            "/tabs/default/events",
+            params={"types": "console", "exclude_console_level": "warning"},
+        ) as stream:
+            assert stream.status_code == 200
+            async for line in stream.aiter_lines():
+                if line.startswith("data:"):
+                    payload = json.loads(line.split(":", 1)[1].strip())
+                    if payload.get("text") in ("sse-warn", "sse-err"):
+                        seen.append(payload)
+                    if any(e.get("text") == "sse-err" for e in seen):
+                        return seen
+        return None
+
+    events = await wait_for(collect, timeout=5)
+    assert events is not None
+    texts = {e.get("text") for e in events}
+    assert "sse-err" in texts
+    assert "sse-warn" not in texts
+
+
 async def test_set_files_and_drop_files(
     client: httpx.AsyncClient, web_server: str, tmp_path: Path
 ) -> None:
@@ -938,6 +1070,39 @@ def test_matches_composes_types_and_exclude_url() -> None:
     assert not _matches(event, "t1", {"console"}, None)
     # Both pass.
     assert _matches(event, "t1", {"request"}, ["other.com"])
+
+
+def test_matches_excludes_console_levels() -> None:
+    from agent_browser.server import _matches
+
+    warning = {"type": "console", "data": {"level": "warning", "text": "w", "tabId": "t1"}}
+    error = {"type": "console", "data": {"level": "error", "text": "e", "tabId": "t1"}}
+    log = {"type": "console", "data": {"level": "log", "text": "l", "tabId": "t1"}}
+    pageerror = {"type": "pageerror", "data": {"message": "boom", "tabId": "t1"}}
+
+    # No filter: everything passes.
+    assert _matches(warning, "t1", None, None, None)
+    assert _matches(error, "t1", None, None, None)
+
+    # Exclude warning: warning dropped, error and log pass.
+    assert not _matches(warning, "t1", None, None, {"warning"})
+    assert _matches(error, "t1", None, None, {"warning"})
+    assert _matches(log, "t1", None, None, {"warning"})
+
+    # Exclude multiple levels.
+    assert not _matches(warning, "t1", None, None, {"warning", "error"})
+    assert not _matches(error, "t1", None, None, {"warning", "error"})
+    assert _matches(log, "t1", None, None, {"warning", "error"})
+
+    # Non-console events are never affected by the level filter.
+    assert _matches(pageerror, "t1", None, None, {"warning", "error"})
+
+    # Console event with no level field passes (nothing to match against).
+    no_level = {"type": "console", "data": {"text": "x", "tabId": "t1"}}
+    assert _matches(no_level, "t1", None, None, {"warning"})
+
+    # Filter composes with types: type filter still applies first.
+    assert not _matches(warning, "t1", {"pageerror"}, None, {"warning"})
 
 
 def test_exclude_urls_helper() -> None:

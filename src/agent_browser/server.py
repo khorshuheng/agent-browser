@@ -113,6 +113,7 @@ class EventsJsonQuery(BaseModel):
     limit: int = Field(default=200, ge=1, le=1000)
     types: str | None = None
     exclude_url: str | None = None
+    exclude_console_level: str | None = None
 
 
 class EventsQuery(BaseModel):
@@ -122,6 +123,7 @@ class EventsQuery(BaseModel):
     tail: int | None = Field(default=None, ge=1, le=1000)
     types: str | None = None
     exclude_url: str | None = None
+    exclude_console_level: str | None = None
 
 
 def strict_query(model: type[BaseModel]) -> Any:
@@ -506,6 +508,7 @@ def create_app(options: ServerOptions | None = None) -> FastAPI:
         tab = await manager.ensure_tab(tab_id)
         wanted = _types(q.types)
         exclude = _parse_exclude(q.exclude_url) or options.exclude_url_patterns
+        no_console = _levels(q.exclude_console_level)
 
         if q.tail is not None or q.cursor is None:
             # Tail mode: the most recent events, newest first. This is the
@@ -513,7 +516,7 @@ def create_app(options: ServerOptions | None = None) -> FastAPI:
             # "what just happened", not the entire retained buffer.
             n = q.tail if q.tail is not None else DEFAULT_TAIL
             all_events, last_seq, dropped = manager.events.since(0)
-            matched = [e for e in all_events if _matches(e, tab.id, wanted, exclude)]
+            matched = [e for e in all_events if _matches(e, tab.id, wanted, exclude, no_console)]
             page = list(reversed(matched[-n:]))
             next_cursor = int(page[0]["seq"]) if page else last_seq
             return {
@@ -527,7 +530,7 @@ def create_app(options: ServerOptions | None = None) -> FastAPI:
 
         # Cursor mode: events since the cursor, oldest first (chronological).
         events, last_seq, dropped = manager.events.since(q.cursor)
-        events = [event for event in events if _matches(event, tab.id, wanted, exclude)]
+        events = [event for event in events if _matches(event, tab.id, wanted, exclude, no_console)]
         page = events[: q.limit]
         next_cursor = int(page[-1]["seq"]) if page else last_seq
         return {
@@ -546,7 +549,15 @@ def create_app(options: ServerOptions | None = None) -> FastAPI:
         tab = await manager.ensure_tab(tab_id)
         exclude = _parse_exclude(q.exclude_url) or options.exclude_url_patterns
         return EventSourceResponse(
-            _event_stream(manager.events, q.cursor, tab.id, _types(q.types), exclude, tail=q.tail),
+            _event_stream(
+                manager.events,
+                q.cursor,
+                tab.id,
+                _types(q.types),
+                exclude,
+                tail=q.tail,
+                exclude_console_levels=_levels(q.exclude_console_level),
+            ),
             ping=15,
         )
 
@@ -556,7 +567,15 @@ def create_app(options: ServerOptions | None = None) -> FastAPI:
     ) -> EventSourceResponse:
         exclude = _parse_exclude(q.exclude_url) or options.exclude_url_patterns
         return EventSourceResponse(
-            _event_stream(manager.events, q.cursor, None, _types(q.types), exclude, tail=q.tail),
+            _event_stream(
+                manager.events,
+                q.cursor,
+                None,
+                _types(q.types),
+                exclude,
+                tail=q.tail,
+                exclude_console_levels=_levels(q.exclude_console_level),
+            ),
             ping=15,
         )
 
@@ -599,6 +618,11 @@ def _types(raw: str | None) -> set[str] | None:
     return values or None
 
 
+def _levels(raw: str | None) -> set[str] | None:
+    """Parse a comma-separated list of console levels to exclude."""
+    return _types(raw)
+
+
 def _parse_exclude(raw: str | None) -> list[str] | None:
     if not raw:
         return None
@@ -615,6 +639,7 @@ def _matches(
     tab_id: str | None,
     types: set[str] | None,
     exclude_patterns: list[str] | None = None,
+    exclude_console_levels: set[str] | None = None,
 ) -> bool:
     if tab_id is not None and event["data"].get("tabId") != tab_id:
         return False
@@ -623,6 +648,9 @@ def _matches(
     if exclude_patterns and event["type"] in _NETWORK_EVENT_TYPES:
         url = event["data"].get("url") or ""
         if any(pattern in url for pattern in exclude_patterns):
+            return False
+    if exclude_console_levels and event["type"] == "console":
+        if (event["data"].get("level") or "") in exclude_console_levels:
             return False
     return True
 
@@ -634,6 +662,7 @@ async def _event_stream(
     types: set[str] | None,
     exclude_patterns: list[str] | None = None,
     tail: int | None = None,
+    exclude_console_levels: set[str] | None = None,
 ) -> AsyncIterator[dict[str, str]]:
     # Replay and subscribe without an await in between, so no event can slip
     # through the gap.
@@ -641,14 +670,22 @@ async def _event_stream(
         # Tail replay: only the last N matching events, oldest first so the
         # stream reads chronologically into live events.
         all_events, last_seq, dropped = bus.since(0)
-        matched = [e for e in all_events if _matches(e, tab_id, types, exclude_patterns)]
+        matched = [
+            e
+            for e in all_events
+            if _matches(e, tab_id, types, exclude_patterns, exclude_console_levels)
+        ]
         events = matched[-tail:]
         cursor = 0
     else:
         effective_cursor = cursor if cursor is not None else 0
         events, last_seq, dropped = bus.since(effective_cursor)
         cursor = effective_cursor
-        events = [e for e in events if _matches(e, tab_id, types, exclude_patterns)]
+        events = [
+            e
+            for e in events
+            if _matches(e, tab_id, types, exclude_patterns, exclude_console_levels)
+        ]
     if dropped:
         yield {
             "event": "dropped",
@@ -669,7 +706,7 @@ async def _event_stream(
             coalesced = bool(meta.get("coalesced"))
             if int(event["seq"]) <= last_seq and not coalesced:
                 continue
-            if not _matches(event, tab_id, types, exclude_patterns):
+            if not _matches(event, tab_id, types, exclude_patterns, exclude_console_levels):
                 continue
             last_seq = max(last_seq, int(event["seq"]))
             yield _sse(event, coalesced=coalesced)
