@@ -50,6 +50,7 @@ from .manager import Manager, UnknownTab
 log = logging.getLogger(__name__)
 
 MAX_BATCH = 500
+DEFAULT_TAIL = 100
 
 
 # ---------------------------------------------------------------------------
@@ -107,7 +108,8 @@ class SnapshotQuery(BaseModel):
 class EventsJsonQuery(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    cursor: int = Field(default=0, ge=0)
+    cursor: int | None = Field(default=None, ge=0)
+    tail: int | None = Field(default=None, ge=1, le=1000)
     limit: int = Field(default=200, ge=1, le=1000)
     types: str | None = None
     exclude_url: str | None = None
@@ -116,7 +118,8 @@ class EventsJsonQuery(BaseModel):
 class EventsQuery(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    cursor: int = Field(default=0, ge=0)
+    cursor: int | None = Field(default=None, ge=0)
+    tail: int | None = Field(default=None, ge=1, le=1000)
     types: str | None = None
     exclude_url: str | None = None
 
@@ -503,6 +506,26 @@ def create_app(options: ServerOptions | None = None) -> FastAPI:
         tab = await manager.ensure_tab(tab_id)
         wanted = _types(q.types)
         exclude = _parse_exclude(q.exclude_url) or options.exclude_url_patterns
+
+        if q.tail is not None or q.cursor is None:
+            # Tail mode: the most recent events, newest first. This is the
+            # default when no cursor is given — an agent's first poll wants
+            # "what just happened", not the entire retained buffer.
+            n = q.tail if q.tail is not None else DEFAULT_TAIL
+            all_events, last_seq, dropped = manager.events.since(0)
+            matched = [e for e in all_events if _matches(e, tab.id, wanted, exclude)]
+            page = list(reversed(matched[-n:]))
+            next_cursor = int(page[0]["seq"]) if page else last_seq
+            return {
+                "cursor": next_cursor,
+                "head": manager.events.seq,
+                "dropped": dropped,
+                "order": "newest_first",
+                "events": [frame(event) for event in page],
+                "more": len(matched) > len(page) or None,
+            }
+
+        # Cursor mode: events since the cursor, oldest first (chronological).
         events, last_seq, dropped = manager.events.since(q.cursor)
         events = [event for event in events if _matches(event, tab.id, wanted, exclude)]
         page = events[: q.limit]
@@ -511,6 +534,7 @@ def create_app(options: ServerOptions | None = None) -> FastAPI:
             "cursor": next_cursor,
             "head": manager.events.seq,
             "dropped": dropped,
+            "order": "oldest_first",
             "events": [frame(event) for event in page],
             "more": len(events) > len(page) or None,
         }
@@ -522,7 +546,7 @@ def create_app(options: ServerOptions | None = None) -> FastAPI:
         tab = await manager.ensure_tab(tab_id)
         exclude = _parse_exclude(q.exclude_url) or options.exclude_url_patterns
         return EventSourceResponse(
-            _event_stream(manager.events, q.cursor, tab.id, _types(q.types), exclude),
+            _event_stream(manager.events, q.cursor, tab.id, _types(q.types), exclude, tail=q.tail),
             ping=15,
         )
 
@@ -532,7 +556,7 @@ def create_app(options: ServerOptions | None = None) -> FastAPI:
     ) -> EventSourceResponse:
         exclude = _parse_exclude(q.exclude_url) or options.exclude_url_patterns
         return EventSourceResponse(
-            _event_stream(manager.events, q.cursor, None, _types(q.types), exclude),
+            _event_stream(manager.events, q.cursor, None, _types(q.types), exclude, tail=q.tail),
             ping=15,
         )
 
@@ -605,14 +629,26 @@ def _matches(
 
 async def _event_stream(
     bus: EventBus,
-    cursor: int,
+    cursor: int | None,
     tab_id: str | None,
     types: set[str] | None,
     exclude_patterns: list[str] | None = None,
+    tail: int | None = None,
 ) -> AsyncIterator[dict[str, str]]:
     # Replay and subscribe without an await in between, so no event can slip
     # through the gap.
-    events, last_seq, dropped = bus.since(cursor)
+    if tail is not None:
+        # Tail replay: only the last N matching events, oldest first so the
+        # stream reads chronologically into live events.
+        all_events, last_seq, dropped = bus.since(0)
+        matched = [e for e in all_events if _matches(e, tab_id, types, exclude_patterns)]
+        events = matched[-tail:]
+        cursor = 0
+    else:
+        effective_cursor = cursor if cursor is not None else 0
+        events, last_seq, dropped = bus.since(effective_cursor)
+        cursor = effective_cursor
+        events = [e for e in events if _matches(e, tab_id, types, exclude_patterns)]
     if dropped:
         yield {
             "event": "dropped",
@@ -624,8 +660,7 @@ async def _event_stream(
             ),
         }
     for event in events:
-        if _matches(event, tab_id, types, exclude_patterns):
-            yield _sse(event)
+        yield _sse(event)
 
     queue = bus.subscribe()
     try:

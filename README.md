@@ -253,8 +253,8 @@ dialogs are auto-dismissed after `--dialog-timeout` (default 30 s, `0` = never).
 | `POST` | `/tabs/:id/batch` | **Run N actions → N deltas** (hot path) |
 | `GET` | `/tabs/:id/dialog` | Pending JavaScript dialog, if any |
 | `POST` | `/tabs/:id/dialog` | Accept/dismiss it |
-| `GET` | `/tabs/:id/events` | SSE stream since `?cursor=` |
-| `GET` | `/tabs/:id/events.json` | Poll this tab's events since `?cursor=&limit=&types=` |
+| `GET` | `/tabs/:id/events` | SSE stream since `?cursor=`, or last N with `?tail=` |
+| `GET` | `/tabs/:id/events.json` | Poll events: newest-first by default, or since `?cursor=` oldest-first; `?tail=&limit=&types=` |
 | `GET` | `/events` | SSE stream across tabs |
 | `GET` | `/artifacts/:id` | Fetch stowed bytes (screenshots) |
 
@@ -413,13 +413,24 @@ curl -N 'localhost:8787/tabs/default/events?cursor=0'
 Frames are `event: <type>` with `id: <seq>`. Reconnect with
 `?cursor=<lastSeq>` to resume. If the cursor predates the retained buffer, the
 stream emits an `event: dropped` frame instead of silently skipping. Filter by
-type with `?types=navigation,pageerror,response`.
+type with `?types=navigation,pageerror,response`. Use `?tail=N` to replay only
+the last N events before switching to the live stream.
 
 High-frequency identical events (console lines, repeated requests) coalesce
 within a 400 ms window; the frame carries a `count`.
 
-Prefer polling? `GET /tabs/:id/events.json?cursor=…&limit=…` returns a page of
-that tab's events plus the next cursor and a `more` flag.
+Prefer polling? `GET /tabs/:id/events.json` has two modes:
+
+- **No cursor** (the default): returns the most recent events, **newest
+  first**, capped at 100. Use `?tail=N` to change the count. The response
+  includes `"order": "newest_first"` and a `cursor` pointing at the newest
+  event returned, so the next poll can pass `?cursor=<that>` to catch newer
+  events.
+- **`?cursor=N`**: returns events after that sequence, **oldest first**
+  (chronological), paged by `?limit=`. The response includes
+  `"order": "oldest_first"`, the next `cursor`, and a `more` flag.
+
+Both modes accept `?types=` and `?exclude_url=` filters.
 
 ## Profile and identity
 

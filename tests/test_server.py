@@ -194,6 +194,7 @@ async def test_events_json_and_sse(client: httpx.AsyncClient, web_server: str) -
     assert body["cursor"] >= 0
     assert "events" in body
     assert len(body["events"]) <= 2
+    assert body["order"] == "oldest_first"
 
     async with client.stream("GET", "/tabs/default/events", params={"cursor": 0}) as stream:
         assert stream.status_code == 200
@@ -207,6 +208,132 @@ async def test_events_json_and_sse(client: httpx.AsyncClient, web_server: str) -
                 break
     assert event_type
     assert payload and payload["type"] == event_type
+
+
+async def test_events_json_no_cursor_defaults_to_newest_first(
+    client: httpx.AsyncClient, web_server: str
+) -> None:
+    """With no cursor and no tail, the poll returns recent events newest-first."""
+    await act(client, action="navigate", url=web(web_server, "form.html"))
+    await act(client, action="evaluate", expression="console.log('first'); true")
+    await act(client, action="evaluate", expression="console.log('second'); true")
+    await act(client, action="evaluate", expression="console.log('third'); true")
+
+    async def logged() -> dict[str, Any] | None:
+        response = await client.get("/tabs/default/events.json", params={"types": "console"})
+        body = response.json()
+        texts = [e.get("text") for e in body["events"]]
+        return body if all(t in texts for t in ("first", "second", "third")) else None
+
+    body = await wait_for(logged)
+    assert body is not None
+    assert body["order"] == "newest_first"
+    texts = [e.get("text") for e in body["events"]]
+    # Newest first: 'third' appears before 'first'.
+    assert texts.index("third") < texts.index("first")
+
+
+async def test_events_json_tail_returns_last_n_newest_first(
+    client: httpx.AsyncClient, web_server: str
+) -> None:
+    """?tail=N returns exactly the N most recent matching events, newest first."""
+    await act(client, action="navigate", url=web(web_server, "form.html"))
+    for i in range(10):
+        await act(client, action="evaluate", expression=f"console.log('line-{i}'); true")
+
+    async def logged() -> dict[str, Any] | None:
+        response = await client.get(
+            "/tabs/default/events.json", params={"types": "console", "tail": 3}
+        )
+        body = response.json()
+        if len(body["events"]) >= 3:
+            return body
+        return None
+
+    body = await wait_for(logged)
+    assert body is not None
+    assert body["order"] == "newest_first"
+    assert len(body["events"]) == 3
+    texts = [e.get("text") for e in body["events"]]
+    # The three most recent lines, newest at index 0.
+    assert texts[0] == "line-9"
+    assert texts[1] == "line-8"
+    assert texts[2] == "line-7"
+    # Cursor points at the newest returned seq so the next poll catches newer events.
+    assert body["cursor"] == body["events"][0]["seq"]
+
+
+async def test_events_json_tail_composes_with_types(
+    client: httpx.AsyncClient, web_server: str
+) -> None:
+    """tail applies after type filtering: last N of the matching subset."""
+    await act(client, action="navigate", url=web(web_server, "form.html"))
+    await act(client, action="evaluate", expression="console.log('a'); true")
+    await act(client, action="evaluate", expression="fetch('/api/x').catch(()=>{}); true")
+    await act(client, action="evaluate", expression="console.log('b'); true")
+
+    async def logged() -> dict[str, Any] | None:
+        response = await client.get(
+            "/tabs/default/events.json", params={"types": "console", "tail": 1}
+        )
+        body = response.json()
+        return body if body["events"] else None
+
+    body = await wait_for(logged)
+    assert body is not None
+    assert len(body["events"]) == 1
+    assert body["events"][0].get("text") == "b"
+
+
+async def test_events_json_explicit_cursor_zero_is_oldest_first(
+    client: httpx.AsyncClient, web_server: str
+) -> None:
+    """?cursor=0 is explicit: oldest-first from the beginning, not tail mode."""
+    await act(client, action="navigate", url=web(web_server, "form.html"))
+    await act(client, action="evaluate", expression="console.log('early'); true")
+    await act(client, action="evaluate", expression="console.log('late'); true")
+
+    async def logged() -> dict[str, Any] | None:
+        response = await client.get(
+            "/tabs/default/events.json", params={"cursor": 0, "types": "console"}
+        )
+        body = response.json()
+        texts = [e.get("text") for e in body["events"]]
+        return body if "early" in texts and "late" in texts else None
+
+    body = await wait_for(logged)
+    assert body is not None
+    assert body["order"] == "oldest_first"
+    texts = [e.get("text") for e in body["events"]]
+    assert texts.index("early") < texts.index("late")
+
+
+async def test_events_sse_tail_replays_only_recent(
+    client: httpx.AsyncClient, web_server: str
+) -> None:
+    """SSE ?tail=N replays only the last N events before switching to live."""
+    await act(client, action="navigate", url=web(web_server, "form.html"))
+    for i in range(6):
+        await act(client, action="evaluate", expression=f"console.log('sse-{i}'); true")
+
+    async def collect() -> list[dict[str, Any]] | None:
+        seen: list[dict[str, Any]] = []
+        async with client.stream(
+            "GET", "/tabs/default/events", params={"types": "console", "tail": 2}
+        ) as stream:
+            assert stream.status_code == 200
+            async for line in stream.aiter_lines():
+                if line.startswith("data:"):
+                    seen.append(json.loads(line.split(":", 1)[1].strip()))
+                    if len(seen) >= 2:
+                        return seen
+        return None
+
+    events = await wait_for(collect, timeout=5)
+    assert events is not None
+    texts = [e.get("text") for e in events]
+    # Replay is chronological (oldest first) leading into the live stream.
+    assert texts == ["sse-4", "sse-5"]
 
 
 async def test_set_files_and_drop_files(
@@ -845,6 +972,58 @@ def test_parse_exclude() -> None:
     assert _parse_exclude("a,b,c") == ["a", "b", "c"]
     assert _parse_exclude("a, b , c") == ["a", "b", "c"]
     assert _parse_exclude("single") == ["single"]
+
+
+def test_tail_mode_picks_last_n_newest_first() -> None:
+    """Tail mode: last N matching events, reversed to newest-first.
+
+    Mirrors the branch in the events_json endpoint without needing a browser.
+    """
+    from agent_browser.events import EventBus
+    from agent_browser.server import _matches
+
+    bus = EventBus(capacity=100, coalesce_window_ms=0)
+    for i in range(20):
+        bus.emit("console", {"tabId": "t1", "text": f"line-{i}"})
+    # Noise from another tab that must be filtered out.
+    bus.emit("console", {"tabId": "t2", "text": "other"})
+
+    all_events, last_seq, _dropped = bus.since(0)
+    matched = [e for e in all_events if _matches(e, "t1", {"console"}, None)]
+    assert len(matched) == 20
+
+    # Tail 5: last 5 matching events, newest first.
+    page = list(reversed(matched[-5:]))
+    assert [e["data"]["text"] for e in page] == [
+        "line-19",
+        "line-18",
+        "line-17",
+        "line-16",
+        "line-15",
+    ]
+    # Cursor is the newest returned seq so the next poll catches newer events.
+    assert int(page[0]["seq"]) == int(matched[-1]["seq"])
+
+    # Tail larger than the buffer returns everything, newest first.
+    page_all = list(reversed(matched[-1000:]))
+    assert len(page_all) == 20
+    assert page_all[0]["data"]["text"] == "line-19"
+    assert page_all[-1]["data"]["text"] == "line-0"
+
+
+def test_cursor_mode_is_oldest_first() -> None:
+    """Cursor mode: events since cursor, chronological order preserved."""
+    from agent_browser.events import EventBus
+
+    bus = EventBus(capacity=100, coalesce_window_ms=0)
+    for i in range(10):
+        bus.emit("console", {"tabId": "t1", "text": f"line-{i}"})
+
+    events, last_seq, _dropped = bus.since(5)
+    seqs = [int(e["seq"]) for e in events]
+    assert seqs == sorted(seqs), "cursor mode must be oldest-first"
+    assert seqs[0] == 6
+    assert last_seq == seqs[-1]
 
 
 async def test_batch_can_omit_events(client: httpx.AsyncClient, web_server: str) -> None:
