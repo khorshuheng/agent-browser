@@ -1,8 +1,8 @@
 # agent-browser
 
-A local HTTP + SSE server that lets a coding agent drive a real browser over a
-small agent-shaped API. Two backends: **Camoucat** (formerly Camoufox), the
-stealth Firefox fork, launched as a persistent headed profile (default), or
+A local HTTP + SSE + MCP server that lets a coding agent drive a real browser
+over a small agent-shaped API. Two backends: **Camoucat** (formerly Camoufox),
+the stealth Firefox fork, launched as a persistent headed profile (default), or
 **Chrome** attached over the DevTools protocol (CDP).
 
 It is built for a **headed** workflow on purpose: the browser window stays
@@ -24,6 +24,8 @@ What you get:
   same response.
 - **Two backends** — launch a persistent Camoucat profile (default), or attach
   to a Chrome you already run via `--backend cdp`.
+- **MCP alongside HTTP** — the same server also exposes an MCP streamable-HTTP
+  endpoint at `/mcp` with the same capabilities as tools.
 - **Camoucat stealth** (camoufox backend) — native C++ fingerprint patches,
   fpgen identity, human cursor movement, and a persistent profile whose
   identity is stable.
@@ -86,8 +88,8 @@ Attach to a Chrome you already run (CDP backend):
 # so give it a dedicated data dir:
 google-chrome --remote-debugging-port=9222 --user-data-dir="$HOME/.chrome-agent" &
 uv run agent-browser --backend cdp --cdp-url http://127.0.0.1:9222
-# add --cdp-share to approve Chrome's per-connection debugging prompt only once
-# per server run (see below)
+# the shared websocket is on by default, so Chrome's per-connection debugging
+# prompt is approved only once per server run (--no-cdp-share to opt out)
 ```
 
 See [Backends](#backends) for what changes when the server does not own the
@@ -169,23 +171,28 @@ discovered via `/json/version` — or a full `ws(s)://` browser websocket URL
 with no HTTP lookup. The latter works with and without `--cdp-share`, and is
 handy when you already know the URL or only the websocket is reachable.
 
-### Chrome's per-connection consent prompt (M144+) and `--cdp-share`
+### Chrome's per-connection consent prompt (M144+) and the share proxy
 
 Chrome M144+ asks you to approve **every new websocket connection** to the
 remote debugging port ("Allow remote debugging?"), and offers no way to
-remember the choice. A plain `--backend cdp` attach opens a new connection on
-every re-attach — server start, `/browser/restart`, the `/health` recovery — so
-each one means another dialog, and retry loops can stack several.
+remember the choice. This applies to any Chrome whose debugging port was not
+user-initiated at launch — e.g. the port was opened by tooling rather than by
+starting Chrome with `--remote-debugging-port` yourself. (A Chrome *launched*
+with the port plus a dedicated `--user-data-dir` bypasses the dialog
+entirely.) Without the share proxy, every attach — server start,
+`/browser/restart`, the `/health` recovery — is a fresh connection and a fresh
+dialog, and retry loops can stack several.
 
-`--cdp-share` removes the repetition: the server holds **one** upstream CDP
-websocket to Chrome — approved once — and re-serves it on `127.0.0.1:9333`.
-The backend's Playwright driver connects to the proxy instead of to Chrome
-directly, so every re-attach is a new *local* connection that reuses the
-already-approved upstream one:
+The share proxy is **on by default** for the `cdp` backend: the server holds
+**one** upstream CDP websocket to Chrome — approved once — and re-serves it on
+`127.0.0.1:9333`. The backend's Playwright driver connects to the proxy instead
+of to Chrome directly, so every re-attach is a new *local* connection that
+reuses the already-approved upstream one:
 
 ```bash
-uv run agent-browser --backend cdp --cdp-share
+uv run agent-browser --backend cdp
 # approve the Chrome dialog once; re-attaches no longer prompt
+# --no-cdp-share attaches directly (prompt on every re-attach)
 ```
 
 - One approval per **server run**: restarting agent-browser — or Chrome
@@ -198,9 +205,9 @@ uv run agent-browser --backend cdp --cdp-share
   (no tabs left paused on `waitForDebuggerOnStart`).
 - `/health` reports the proxy state under `browser.cdpShare` (`upstream`,
   `upstreamConnects`, `downstreamConnected`, `liveSessions`).
-- Configuration: `[cdp]` keys `share` and `share_port`, env vars
+- Configuration: `[cdp]` keys `share` (default `true`) and `share_port`, env vars
   `AGENT_BROWSER_CDP_SHARE` / `AGENT_BROWSER_CDP_SHARE_PORT`, flags
-  `--cdp-share` / `--cdp-share-port`.
+  `--cdp-share` / `--no-cdp-share` / `--cdp-share-port`.
 
 ## The captcha / login workflow
 
@@ -259,10 +266,42 @@ dialogs are auto-dismissed after `--dialog-timeout` (default 30 s, `0` = never).
 | `GET` | `/tabs/:id/events.json` | Poll events: newest-first by default, or since `?cursor=` oldest-first; `?tail=&limit=&types=&exclude_url=&exclude_console_level=` |
 | `GET` | `/events` | SSE stream across tabs |
 | `GET` | `/artifacts/:id` | Fetch stowed bytes (screenshots) |
+| `GET`/`POST` | `/mcp` | **MCP interface** (streamable HTTP) — same capabilities as tools |
 
 Tab ids are stable and human-sized (`t1`, `t2`, ...).
 `/tabs/default/...` targets the most recently used tab, creating one if none is
 open. New tabs (including popups) are adopted automatically.
+
+### MCP interface
+
+The same process and port also serve an [MCP](https://modelcontextprotocol.io)
+endpoint (streamable HTTP) at `/mcp`, so an MCP client drives the same browser
+as the HTTP API. Point any MCP client at `http://127.0.0.1:8787/mcp`; the tools
+mirror the routes above one-to-one:
+
+| Tool | HTTP equivalent |
+| --- | --- |
+| `health` | `GET /health` |
+| `actions_catalog` | `GET /actions` |
+| `list_tabs`, `new_tab`, `close_tab`, `focus_tab` | `GET/POST/DELETE /tabs`, `POST /tabs/:id/focus` |
+| `snapshot`, `challenge` | `GET /tabs/:id/snapshot`, `GET /tabs/:id/challenge` |
+| `act`, `batch` | `POST /tabs/:id/act`, `POST /tabs/:id/batch` |
+| `get_dialog`, `handle_dialog` | `GET/POST /tabs/:id/dialog` |
+| `events` | `GET /tabs/:id/events.json` (polling) |
+| `restart_browser` | `POST /browser/restart` |
+
+Errors that HTTP maps to status codes come back as tool errors
+(`isError: true`) carrying the same message and hint, and numeric parameters
+carry the same range limits as the HTTP query models (out-of-range values are
+rejected with a validation error). Screenshot bytes are stowed server-side like
+over HTTP; the tool result carries an `artifact` path **relative to the server
+base URL** (the URL you connected to, without `/mcp`) — fetch it over HTTP.
+
+The endpoint validates the `Host`/`Origin` headers (DNS-rebinding protection)
+for the addresses the server is bound to. A wildcard bind (`--host 0.0.0.0`)
+cannot be allowlisted, so the server **refuses to start** there unless you
+explicitly pass `--mcp-allow-wildcard` (env `AGENT_BROWSER_MCP_ALLOW_WILDCARD`,
+config `server.mcp_allow_wildcard`), which disables that validation on `/mcp`.
 
 ### Snapshots
 
@@ -528,6 +567,11 @@ agent-browser [options]
                         ~/.config/agent-browser/config.toml when present)
   --backend <name>      camoufox (default) or cdp
   --cdp-url <url>       CDP endpoint for --backend cdp (default http://127.0.0.1:9222)
+  --cdp-share           Share one approved CDP websocket across re-attaches
+                        (default on; see the consent-prompt section below)
+  --no-cdp-share        Attach directly; every re-attach then re-triggers
+                        Chrome's per-connection consent prompt
+  --cdp-share-port <n>  Local port for the share proxy (default 9333)
   --http-port <n>       HTTP port (default 8787)
   --host <addr>         Bind address (default 127.0.0.1)
   --headless            No window
@@ -555,6 +599,8 @@ agent-browser [options]
                         matching console events are dropped from streams and
                         batch deltas
   --dialog-timeout <ms> Auto-dismiss JS dialogs after this (30000; 0 = never)
+  --mcp-allow-wildcard  Allow the MCP endpoint on a wildcard bind (refused by
+                        default; disables Host/Origin validation on /mcp)
   --debug               Include stack traces in error responses
   --print-config        Print the resolved configuration as TOML and exit
   --version
@@ -563,6 +609,8 @@ agent-browser [options]
 Environment: `AGENT_BROWSER_BACKEND`, `AGENT_BROWSER_HOST`, `AGENT_BROWSER_PORT`,
 `AGENT_BROWSER_SETTLE_MS`, `AGENT_BROWSER_PROFILE`, `AGENT_BROWSER_OS`,
 `AGENT_BROWSER_HEADLESS` (`1`/`true`/`virtual`), `AGENT_BROWSER_CDP_URL`,
+`AGENT_BROWSER_CDP_SHARE`, `AGENT_BROWSER_CDP_SHARE_PORT`,
+`AGENT_BROWSER_MCP_ALLOW_WILDCARD`,
 `AGENT_BROWSER_EXCLUDE_URL`, `AGENT_BROWSER_EXCLUDE_CONSOLE_LEVEL`.
 
 ## Configuration
@@ -589,6 +637,7 @@ humanize = true
 
 [cdp]                       # only honored when backend = "cdp"
 cdp_url = "http://127.0.0.1:9222"
+share = true                # one approved upstream websocket per server run
 ```
 
 Only the section of the selected backend is honored; the other is declarative,
@@ -627,6 +676,8 @@ The suite runs every test against **both backends**: the `camoufox` lane
 launches a real Camoucat with a temporary profile, and the `cdp` lane launches
 a scratch headless Chrome (`--remote-debugging-port=0`; skipped with an
 explicit message when no Chrome is found — set `CHROME_BIN` to point at one).
+The `cdp` lane attaches directly (`share = false`); the shared-websocket mode
+has its own tests in `tests/test_cdp_share.py`.
 Both lanes start the server in-process and drive it against local HTTP
 fixtures — no network required. It covers snapshots and refs, batched
 fill/select/check/click, console coalescing, page errors, network events,

@@ -385,10 +385,9 @@ async def test_playwright_through_proxy_with_ws_cdp_url(cdp_chrome: str) -> None
 
 
 async def test_server_share_mode_health_and_restart(cdp_chrome: str) -> None:
+    """Share mode is the default: no share=True needed, restart reuses upstream."""
     options = ServerOptions(
-        browser=BrowserOptions(
-            backend="cdp", cdp=CdpOptions(cdp_url=cdp_chrome, share=True, share_port=0)
-        ),
+        browser=BrowserOptions(backend="cdp", cdp=CdpOptions(cdp_url=cdp_chrome, share_port=0)),
         settle_ms=60,
         dialog_timeout_ms=2_000,
     )
@@ -420,7 +419,7 @@ async def test_server_accepts_ws_cdp_url_without_share(cdp_chrome: str) -> None:
     async with httpx.AsyncClient() as http:
         ws_url = (await http.get(f"{cdp_chrome}/json/version")).json()["webSocketDebuggerUrl"]
     options = ServerOptions(
-        browser=BrowserOptions(backend="cdp", cdp=CdpOptions(cdp_url=ws_url)),
+        browser=BrowserOptions(backend="cdp", cdp=CdpOptions(cdp_url=ws_url, share=False)),
         settle_ms=60,
         dialog_timeout_ms=2_000,
     )

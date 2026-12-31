@@ -285,14 +285,22 @@ def test_cli_layer_cdp_share_flags() -> None:
     layer = cli_layer(_parse("--backend", "cdp", "--cdp-share", "--cdp-share-port", "9444"))
     assert layer == {"backend": "cdp", "cdp": {"share": True, "share_port": 9444}}
     assert cli_layer(_parse("--backend", "cdp")) == {"backend": "cdp"}
+    # Share is the default; the opt-out flag is what reaches the config layer.
+    assert cli_layer(_parse("--backend", "cdp", "--no-cdp-share")) == {
+        "backend": "cdp",
+        "cdp": {"share": False},
+    }
 
 
 def test_build_options_cdp_share() -> None:
     options = build_options({"backend": "cdp", "cdp": {"share": True, "share_port": 9444}})
     assert options.browser.cdp.share is True
     assert options.browser.cdp.share_port == 9444
+    # Default on: one approved upstream connection per server run.
     defaults = build_options({"backend": "cdp"})
-    assert defaults.browser.cdp.share is False
+    assert defaults.browser.cdp.share is True
+    opted_out = build_options({"backend": "cdp", "cdp": {"share": False}})
+    assert opted_out.browser.cdp.share is False
 
 
 def test_build_options_rejects_bad_share_types() -> None:
@@ -300,6 +308,26 @@ def test_build_options_rejects_bad_share_types() -> None:
         build_options({"backend": "cdp", "cdp": {"share": "yes"}})
     with pytest.raises(ValueError, match="share_port"):
         build_options({"backend": "cdp", "cdp": {"share_port": True}})
+
+
+def test_mcp_allow_wildcard_option() -> None:
+    # Default: the MCP endpoint refuses a wildcard bind.
+    assert build_options({}).mcp_allow_wildcard is False
+    assert build_options({"server": {"mcp_allow_wildcard": True}}).mcp_allow_wildcard is True
+    with pytest.raises(ValueError, match="mcp_allow_wildcard"):
+        build_options({"server": {"mcp_allow_wildcard": "yes"}})
+
+
+def test_env_layer_mcp_allow_wildcard() -> None:
+    layer = env_layer({"AGENT_BROWSER_MCP_ALLOW_WILDCARD": "true"})
+    assert layer == {"server": {"mcp_allow_wildcard": True}}
+    with pytest.raises(ValueError, match="AGENT_BROWSER_MCP_ALLOW_WILDCARD"):
+        env_layer({"AGENT_BROWSER_MCP_ALLOW_WILDCARD": "maybe"})
+
+
+def test_cli_layer_mcp_allow_wildcard() -> None:
+    assert cli_layer(_parse("--mcp-allow-wildcard")) == {"server": {"mcp_allow_wildcard": True}}
+    assert cli_layer(_parse()) == {}
 
 
 def test_applicability_rejects_cdp_share_under_camoufox() -> None:

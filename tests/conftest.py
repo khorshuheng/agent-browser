@@ -117,8 +117,11 @@ def browser_options(
     if request.param == "cdp":
         # Lazy: the camoufox lane must not depend on a Chrome being installed.
         cdp_chrome = request.getfixturevalue("cdp_chrome")
+        # share=False on purpose: this lane exercises direct attach (and avoids
+        # the fixed default share port colliding with a running server); the
+        # shared-websocket mode has its own tests in test_cdp_share.py.
         return ServerOptions(
-            browser=BrowserOptions(backend="cdp", cdp=CdpOptions(cdp_url=cdp_chrome)),
+            browser=BrowserOptions(backend="cdp", cdp=CdpOptions(cdp_url=cdp_chrome, share=False)),
             settle_ms=60,
             dialog_timeout_ms=2_000,
         )

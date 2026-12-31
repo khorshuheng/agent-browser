@@ -71,6 +71,7 @@ ENV_MAP: dict[str, tuple[str, ...]] = {
     "AGENT_BROWSER_CDP_SHARE_PORT": ("cdp", "share_port"),
     "AGENT_BROWSER_EXCLUDE_URL": ("server", "exclude_url_patterns"),
     "AGENT_BROWSER_EXCLUDE_CONSOLE_LEVEL": ("server", "exclude_console_levels"),
+    "AGENT_BROWSER_MCP_ALLOW_WILDCARD": ("server", "mcp_allow_wildcard"),
 }
 
 Layer = dict[str, Any]
@@ -163,8 +164,12 @@ class CdpOptions:
     cdp_url: str = DEFAULT_CDP_URL
     #: Hold one approved upstream CDP websocket and re-serve it locally, so
     #: re-attaches do not re-trigger Chrome M144+'s per-connection
-    #: "Allow remote debugging?" consent dialog.
-    share: bool = False
+    #: "Allow remote debugging?" consent dialog. Default on: without it every
+    #: attach (server start, restart, /health re-attach) is a fresh connection
+    #: and a fresh prompt on any Chrome whose debugging port was not
+    #: user-initiated at launch. Opt out with --no-cdp-share /
+    #: AGENT_BROWSER_CDP_SHARE=false / share = false.
+    share: bool = True
     #: Local port the share proxy listens on (loopback only).
     share_port: int = DEFAULT_CDP_SHARE_PORT
 
@@ -199,6 +204,10 @@ class ServerOptions:
     exclude_console_levels: list[str] | None = None
     debug: bool = False
     fail_fast: bool = False
+    #: Allow the MCP endpoint on a wildcard bind (0.0.0.0/::). Default False:
+    #: DNS-rebinding protection cannot be configured for a wildcard host, so
+    #: the endpoint refuses to start there unless this is set.
+    mcp_allow_wildcard: bool = False
 
 
 _SECTION_KEYS: dict[str, set[str]] = {
@@ -252,7 +261,7 @@ def _coerce_env(name: str, raw: str) -> Any:
             return int(raw)
         except ValueError:
             raise ValueError(f"{name}: expected an integer, got {raw!r}") from None
-    if name.endswith("_HEADLESS") or name.endswith("_SHARE"):
+    if name.endswith("_HEADLESS") or name.endswith("_SHARE") or name.endswith("_WILDCARD"):
         lowered = raw.strip().lower()
         if lowered in ("1", "true", "yes", "on"):
             return True
@@ -341,7 +350,7 @@ def build_options(merged: Mapping[str, Any]) -> ServerOptions:
     ):
         if key in server_values:
             server_values[key] = _expect("server", key, server_values[key], int)
-    for key in ("debug", "fail_fast"):
+    for key in ("debug", "fail_fast", "mcp_allow_wildcard"):
         if key in server_values:
             server_values[key] = _expect("server", key, server_values[key], bool)
     if "host" in server_values:

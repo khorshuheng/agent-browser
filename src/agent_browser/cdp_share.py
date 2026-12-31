@@ -16,6 +16,10 @@ proxy only tracks CDP session ids so it can clean up after a client leaves.
 One downstream client at a time (the backend's driver is the only client).
 If the upstream connection itself dies — Chrome quit, network drop — a new
 upstream connection is unavoidable and Chrome will ask once more.
+
+The proxy is enabled by default for the ``cdp`` backend
+(``CdpOptions.share``); ``--no-cdp-share`` / ``share = false`` opts out and
+attaches directly.
 """
 
 from __future__ import annotations

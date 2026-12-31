@@ -1365,7 +1365,7 @@ async def test_exclude_url_composes_with_types(client: httpx.AsyncClient, web_se
 
 
 def test_matches_excludes_network_urls() -> None:
-    from agent_browser.server import _matches
+    from agent_browser.event_filters import matches as _matches
 
     req_event = {"type": "request", "data": {"url": "https://datadoghq.com/intake", "tabId": "t1"}}
     resp_event = {
@@ -1390,7 +1390,7 @@ def test_matches_excludes_network_urls() -> None:
 
 
 def test_matches_composes_types_and_exclude_url() -> None:
-    from agent_browser.server import _matches
+    from agent_browser.event_filters import matches as _matches
 
     event = {"type": "request", "data": {"url": "https://datadoghq.com/x", "tabId": "t1"}}
 
@@ -1403,7 +1403,7 @@ def test_matches_composes_types_and_exclude_url() -> None:
 
 
 def test_matches_excludes_console_levels() -> None:
-    from agent_browser.server import _matches
+    from agent_browser.event_filters import matches as _matches
 
     warning = {"type": "console", "data": {"level": "warning", "text": "w", "tabId": "t1"}}
     error = {"type": "console", "data": {"level": "error", "text": "e", "tabId": "t1"}}
@@ -1483,7 +1483,7 @@ def test_exclude_console_levels_helper() -> None:
 
 
 def test_parse_exclude() -> None:
-    from agent_browser.server import _parse_exclude
+    from agent_browser.event_filters import parse_exclude as _parse_exclude
 
     assert _parse_exclude(None) is None
     assert _parse_exclude("") is None
@@ -1498,8 +1498,8 @@ def test_tail_mode_picks_last_n_newest_first() -> None:
 
     Mirrors the branch in the events_json endpoint without needing a browser.
     """
+    from agent_browser.event_filters import matches as _matches
     from agent_browser.events import EventBus
-    from agent_browser.server import _matches
 
     bus = EventBus(capacity=100, coalesce_window_ms=0)
     for i in range(20):

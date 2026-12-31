@@ -18,6 +18,10 @@ The interface is deliberately small and agent-shaped:
     GET  /tabs/{id}/events.json     polling variant
     GET  /events                    SSE stream across tabs
     GET  /artifacts/{id}            stowed screenshot bytes
+
+Alongside the HTTP routes the same process serves an MCP interface
+(streamable HTTP) at /mcp, exposing the same capabilities as tools; see
+mcp_interface.py.
 """
 
 from __future__ import annotations
@@ -43,9 +47,18 @@ from .actions import ActionError, list_actions
 from .browser import BrowserLaunchError
 from .config import ServerOptions
 from .errors import BROWSER_CLOSED_HINT, BrowserUnavailable, is_closed_error
+from .event_filters import (
+    level_set,
+    matches,
+    parse_exclude,
+    parse_levels,
+    parse_status_filter,
+    parse_types,
+)
 from .events import Event, EventBus, frame
 from .executor import Executor
-from .manager import Manager, UnknownTab
+from .manager import Manager, UnknownTab, resolve_tab
+from .mcp_interface import MCP_PATH, create_mcp_app, create_mcp_server
 
 log = logging.getLogger(__name__)
 
@@ -218,6 +231,10 @@ def create_app(options: ServerOptions | None = None) -> FastAPI:
         )
         manager.cdp_share = share_proxy
 
+    # The MCP interface shares this process, port and browser with HTTP.
+    mcp_server = create_mcp_server(manager, executor, artifacts, options)
+    mcp_app = create_mcp_app(mcp_server, options)
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         if share_proxy is not None:
@@ -229,7 +246,8 @@ def create_app(options: ServerOptions | None = None) -> FastAPI:
                 raise RuntimeError(
                     f"cannot start the CDP share proxy on port "
                     f"{options.browser.cdp.share_port}: {error}\n"
-                    "  * pass --cdp-share-port to use a different port, or drop --cdp-share"
+                    "  * pass --cdp-share-port to use a different port, or\n"
+                    "  * pass --no-cdp-share to attach to Chrome directly"
                 ) from error
             # Port 0 means "pick a free one"; the backend reads the port from
             # the options when it attaches, so write the bound port back.
@@ -242,7 +260,10 @@ def create_app(options: ServerOptions | None = None) -> FastAPI:
                 raise
         gc_task = asyncio.create_task(_gc_loop(artifacts))
         try:
-            yield
+            # The mounted MCP app's lifespan runs its streamable-HTTP session
+            # manager; Starlette does not run sub-app lifespans on its own.
+            async with mcp_app.router.lifespan_context(mcp_app):
+                yield
         finally:
             gc_task.cancel()
             await manager.close()
@@ -265,6 +286,12 @@ def create_app(options: ServerOptions | None = None) -> FastAPI:
     app.state.artifacts = artifacts
     app.state.options = options
     app.state.share_proxy = share_proxy
+    app.state.mcp = mcp_server
+
+    # Serve the MCP streamable-HTTP endpoint on the same port as the HTTP
+    # API. The routes are added directly (not mounted) so /mcp keeps exact
+    # path semantics, including the trailing-slash redirect.
+    app.router.routes.extend(mcp_app.routes)
 
     # -- errors ------------------------------------------------------------
 
@@ -346,6 +373,7 @@ def create_app(options: ServerOptions | None = None) -> FastAPI:
                 "GET /tabs/{id}/events.json",
                 "GET /events",
                 "GET /artifacts/{id}",
+                f"MCP (streamable HTTP) {MCP_PATH}",
             ],
         }
 
@@ -461,7 +489,7 @@ def create_app(options: ServerOptions | None = None) -> FastAPI:
         _: NoQuery = Depends(strict_query(NoQuery)),
         body: dict[str, Any] = Body(...),
     ) -> dict[str, Any]:
-        tab = await _resolve_tab(manager, tab_id)
+        tab = await resolve_tab(manager, tab_id)
         async with tab.lock:
             out = await executor.run(
                 tab,
@@ -492,7 +520,7 @@ def create_app(options: ServerOptions | None = None) -> FastAPI:
                 f"too many commands ({len(body.commands)}); max {MAX_BATCH} per batch",
                 code="bad_request",
             )
-        tab = await _resolve_tab(manager, tab_id)
+        tab = await resolve_tab(manager, tab_id)
         async with tab.lock:
             out = await executor.run(
                 tab,
@@ -532,17 +560,26 @@ def create_app(options: ServerOptions | None = None) -> FastAPI:
         tab_id: str, q: EventsJsonQuery = Depends(strict_query(EventsJsonQuery))
     ) -> dict[str, Any]:
         tab = await manager.ensure_tab(tab_id)
-        wanted = _types(q.types)
-        exclude = _parse_exclude(q.exclude_url) or options.exclude_url_patterns
-        no_console = _levels(q.exclude_console_level) or _level_set(options.exclude_console_levels)
-        methods = _types(q.method)
-        status_pred = _parse_status_filter(q.status)
-        resource_types = _types(q.resource_type)
+        wanted = parse_types(q.types)
+        exclude = parse_exclude(q.exclude_url) or options.exclude_url_patterns
+        no_console = parse_levels(q.exclude_console_level) or level_set(
+            options.exclude_console_levels
+        )
+        methods = parse_types(q.method)
+        status_pred = parse_status_filter(q.status)
+        resource_types = parse_types(q.resource_type)
 
         def match(e: Event) -> bool:
-            return _matches(
-                e, tab.id, wanted, exclude, no_console,
-                q.url_contains, methods, status_pred, resource_types,
+            return matches(
+                e,
+                tab.id,
+                wanted,
+                exclude,
+                no_console,
+                q.url_contains,
+                methods,
+                status_pred,
+                resource_types,
             )
 
         if q.tail is not None or q.cursor is None:
@@ -582,21 +619,23 @@ def create_app(options: ServerOptions | None = None) -> FastAPI:
         tab_id: str, q: EventsQuery = Depends(strict_query(EventsQuery))
     ) -> EventSourceResponse:
         tab = await manager.ensure_tab(tab_id)
-        exclude = _parse_exclude(q.exclude_url) or options.exclude_url_patterns
-        no_console = _levels(q.exclude_console_level) or _level_set(options.exclude_console_levels)
+        exclude = parse_exclude(q.exclude_url) or options.exclude_url_patterns
+        no_console = parse_levels(q.exclude_console_level) or level_set(
+            options.exclude_console_levels
+        )
         return EventSourceResponse(
             _event_stream(
                 manager.events,
                 q.cursor,
                 tab.id,
-                _types(q.types),
+                parse_types(q.types),
                 exclude,
                 tail=q.tail,
                 exclude_console_levels=no_console,
                 url_contains=q.url_contains,
-                methods=_types(q.method),
-                status_predicate=_parse_status_filter(q.status),
-                resource_types=_types(q.resource_type),
+                methods=parse_types(q.method),
+                status_predicate=parse_status_filter(q.status),
+                resource_types=parse_types(q.resource_type),
             ),
             ping=15,
         )
@@ -605,21 +644,23 @@ def create_app(options: ServerOptions | None = None) -> FastAPI:
     async def all_events(
         q: EventsQuery = Depends(strict_query(EventsQuery)),
     ) -> EventSourceResponse:
-        exclude = _parse_exclude(q.exclude_url) or options.exclude_url_patterns
-        no_console = _levels(q.exclude_console_level) or _level_set(options.exclude_console_levels)
+        exclude = parse_exclude(q.exclude_url) or options.exclude_url_patterns
+        no_console = parse_levels(q.exclude_console_level) or level_set(
+            options.exclude_console_levels
+        )
         return EventSourceResponse(
             _event_stream(
                 manager.events,
                 q.cursor,
                 None,
-                _types(q.types),
+                parse_types(q.types),
                 exclude,
                 tail=q.tail,
                 exclude_console_levels=no_console,
                 url_contains=q.url_contains,
-                methods=_types(q.method),
-                status_predicate=_parse_status_filter(q.status),
-                resource_types=_types(q.resource_type),
+                methods=parse_types(q.method),
+                status_predicate=parse_status_filter(q.status),
+                resource_types=parse_types(q.resource_type),
             ),
             ping=15,
         )
@@ -656,100 +697,6 @@ def _optional_int(value: Any) -> int | None:
         return None
 
 
-def _types(raw: str | None) -> set[str] | None:
-    if not raw:
-        return None
-    values = {part.strip() for part in raw.split(",") if part.strip()}
-    return values or None
-
-
-def _levels(raw: str | None) -> set[str] | None:
-    """Parse a comma-separated list of console levels to exclude."""
-    return _types(raw)
-
-
-def _level_set(levels: list[str] | None) -> set[str] | None:
-    """Convert a config-list of console levels to a set for _matches."""
-    return set(levels) if levels else None
-
-
-def _parse_exclude(raw: str | None) -> list[str] | None:
-    if not raw:
-        return None
-    values = [part.strip() for part in raw.split(",") if part.strip()]
-    return values or None
-
-
-# Event types whose data carries a URL that exclude_url_patterns can match.
-_NETWORK_EVENT_TYPES = frozenset({"request", "response", "requestfailed"})
-
-
-def _parse_status_filter(raw: str | None) -> callable | None:
-    """Parse a status filter string into a predicate function.
-
-    Supports: exact code ("200"), class ("4xx"), comparison (">=400", "<300").
-    """
-    if not raw:
-        return None
-    raw = raw.strip()
-    if raw.endswith("xx") and raw[:1].isdigit():
-        prefix = raw[0]
-        return lambda s: str(s).startswith(prefix)
-    if raw.startswith(">="):
-        threshold = int(raw[2:])
-        return lambda s: s is not None and s >= threshold
-    if raw.startswith("<="):
-        threshold = int(raw[2:])
-        return lambda s: s is not None and s <= threshold
-    if raw.startswith(">"):
-        threshold = int(raw[1:])
-        return lambda s: s is not None and s > threshold
-    if raw.startswith("<"):
-        threshold = int(raw[1:])
-        return lambda s: s is not None and s < threshold
-    try:
-        code = int(raw)
-        return lambda s: s == code
-    except ValueError:
-        return None
-
-
-def _matches(
-    event: Event,
-    tab_id: str | None,
-    types: set[str] | None,
-    exclude_patterns: list[str] | None = None,
-    exclude_console_levels: set[str] | None = None,
-    url_contains: str | None = None,
-    methods: set[str] | None = None,
-    status_predicate: callable | None = None,
-    resource_types: set[str] | None = None,
-) -> bool:
-    if tab_id is not None and event["data"].get("tabId") != tab_id:
-        return False
-    if types and event["type"] not in types:
-        return False
-    is_network = event["type"] in _NETWORK_EVENT_TYPES
-    if is_network:
-        url = event["data"].get("url") or ""
-        if exclude_patterns and any(pattern in url for pattern in exclude_patterns):
-            return False
-        if url_contains and url_contains not in url:
-            return False
-        if methods and (event["data"].get("method") or "").upper() not in methods:
-            return False
-        if resource_types and (event["data"].get("resourceType") or "") not in resource_types:
-            return False
-        if status_predicate is not None:
-            status = event["data"].get("status")
-            if status is None or not status_predicate(status):
-                return False
-    if exclude_console_levels and event["type"] == "console":
-        if (event["data"].get("level") or "") in exclude_console_levels:
-            return False
-    return True
-
-
 async def _event_stream(
     bus: EventBus,
     cursor: int | None,
@@ -772,9 +719,16 @@ async def _event_stream(
         matched = [
             e
             for e in all_events
-            if _matches(
-                e, tab_id, types, exclude_patterns, exclude_console_levels,
-                url_contains, methods, status_predicate, resource_types,
+            if matches(
+                e,
+                tab_id,
+                types,
+                exclude_patterns,
+                exclude_console_levels,
+                url_contains,
+                methods,
+                status_predicate,
+                resource_types,
             )
         ]
         events = matched[-tail:]
@@ -786,9 +740,16 @@ async def _event_stream(
         events = [
             e
             for e in events
-            if _matches(
-                e, tab_id, types, exclude_patterns, exclude_console_levels,
-                url_contains, methods, status_predicate, resource_types,
+            if matches(
+                e,
+                tab_id,
+                types,
+                exclude_patterns,
+                exclude_console_levels,
+                url_contains,
+                methods,
+                status_predicate,
+                resource_types,
             )
         ]
     if dropped:
@@ -811,9 +772,16 @@ async def _event_stream(
             coalesced = bool(meta.get("coalesced"))
             if int(event["seq"]) <= last_seq and not coalesced:
                 continue
-            if not _matches(
-                event, tab_id, types, exclude_patterns, exclude_console_levels,
-                url_contains, methods, status_predicate, resource_types,
+            if not matches(
+                event,
+                tab_id,
+                types,
+                exclude_patterns,
+                exclude_console_levels,
+                url_contains,
+                methods,
+                status_predicate,
+                resource_types,
             ):
                 continue
             last_seq = max(last_seq, int(event["seq"]))
@@ -828,27 +796,6 @@ def _sse(event: Event, *, coalesced: bool = False) -> dict[str, str]:
         "id": str(event["seq"]),
         "data": json.dumps(frame(event, coalesced=coalesced), separators=(",", ":")),
     }
-
-
-async def _resolve_tab(manager: Manager, tab_id: str) -> Any:
-    """Resolve a tab, recovering once when the browser has gone away.
-
-    Resolving the tab happens before any command runs, so relaunching here
-    cannot replay a half-applied batch: there is nothing to replay yet.
-    """
-    try:
-        return await manager.ensure_tab(tab_id)
-    except UnknownTab:
-        raise
-    except Exception as error:  # noqa: BLE001 - recover from a closed browser
-        if not is_closed_error(error):
-            raise
-        log.warning("tab resolution hit a closed browser; relaunching")
-        try:
-            await manager.restart("the browser context was gone")
-        except BrowserLaunchError as launch_error:
-            raise BrowserUnavailable(str(launch_error)) from launch_error
-        return await manager.ensure_tab(tab_id)
 
 
 async def _gc_loop(artifacts: ArtifactStore) -> None:

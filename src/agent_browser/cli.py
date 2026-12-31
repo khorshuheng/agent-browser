@@ -28,6 +28,7 @@ from .config import (
     merge_layers,
     options_to_layer,
 )
+from .mcp_interface import MCP_PATH, WILDCARD_HOSTS
 from .server import create_app
 
 log = logging.getLogger(__name__)
@@ -72,13 +73,24 @@ def build_parser() -> argparse.ArgumentParser:
             "(backend=cdp only)"
         ),
     )
-    parser.add_argument(
+    share_group = parser.add_mutually_exclusive_group()
+    share_group.add_argument(
         "--cdp-share",
         action="store_true",
         help=(
-            "hold one approved CDP websocket to Chrome and re-serve it locally, so "
-            "re-attaches do not re-trigger Chrome M144+'s per-connection "
-            "'Allow remote debugging?' prompt (backend=cdp only)"
+            "hold one approved CDP websocket to Chrome and re-serve it locally "
+            "(default; kept for explicitness) so re-attaches do not re-trigger "
+            "Chrome M144+'s per-connection 'Allow remote debugging?' prompt "
+            "(backend=cdp only)"
+        ),
+    )
+    share_group.add_argument(
+        "--no-cdp-share",
+        action="store_true",
+        help=(
+            "attach directly to Chrome instead of through the shared websocket; "
+            "every re-attach then re-triggers Chrome's per-connection consent "
+            "prompt (backend=cdp only)"
         ),
     )
     parser.add_argument(
@@ -196,6 +208,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--debug", action="store_true", help="include stack traces in error responses"
     )
     parser.add_argument(
+        "--mcp-allow-wildcard",
+        action="store_true",
+        help=(
+            "allow the MCP endpoint on a wildcard bind (--host 0.0.0.0/::); "
+            "DNS-rebinding protection on /mcp is then disabled (default: refuse)"
+        ),
+    )
+    parser.add_argument(
         "--print-config",
         action="store_true",
         help="print the resolved configuration (defaults + file + env + flags) as TOML and exit",
@@ -246,7 +266,9 @@ def cli_layer(args: argparse.Namespace) -> Layer:
         put(None, "backend", passed["backend"])
     if "cdp_url" in passed:
         put("cdp", "cdp_url", passed["cdp_url"])
-    if passed.get("cdp_share"):
+    if passed.get("no_cdp_share"):
+        put("cdp", "share", False)
+    elif passed.get("cdp_share"):
         put("cdp", "share", True)
     if "cdp_share_port" in passed:
         put("cdp", "share_port", passed["cdp_share_port"])
@@ -266,6 +288,8 @@ def cli_layer(args: argparse.Namespace) -> Layer:
         put("server", "dialog_timeout_ms", passed["dialog_timeout"])
     if passed.get("debug"):
         put("server", "debug", True)
+    if passed.get("mcp_allow_wildcard"):
+        put("server", "mcp_allow_wildcard", True)
 
     cam: dict[str, object] = {}
     if "profile" in passed:
@@ -370,6 +394,17 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.write(dumps_toml(options_to_layer(options)))
         return 0
 
+    if options.host in WILDCARD_HOSTS and not options.mcp_allow_wildcard:
+        print(
+            f"MCP endpoint refuses the wildcard bind host "
+            f"{options.host or '(empty)'!r}: DNS-rebinding protection cannot be "
+            "configured when every interface is bound.\n"
+            "  * pass --host <address> to bind a specific interface, or\n"
+            "  * pass --mcp-allow-wildcard to accept the risk.",
+            file=sys.stderr,
+        )
+        return 1
+
     if options.browser.backend == "camoufox":
         # Pre-flight checks only mean something for a browser we launch.
         camoufox = options.browser.camoufox
@@ -401,6 +436,13 @@ def main(argv: list[str] | None = None) -> int:
     app = create_app(options)
 
     print(f"agent-browser listening on http://{options.host}:{options.http_port}")
+    print(f"MCP endpoint (streamable HTTP): http://{options.host}:{options.http_port}{MCP_PATH}")
+    if options.host in WILDCARD_HOSTS:
+        print(
+            "warning: wildcard bind accepted via --mcp-allow-wildcard; "
+            "/mcp has no Host/Origin validation",
+            file=sys.stderr,
+        )
     if options.browser.backend == "camoufox":
         camoufox = options.browser.camoufox
         print(f"profile: {camoufox.profile}")
@@ -414,7 +456,8 @@ def main(argv: list[str] | None = None) -> int:
         if cdp.share:
             print(
                 f"cdp-share: one approved upstream connection, re-served on "
-                f"127.0.0.1:{cdp.share_port} — approve Chrome's prompt once"
+                f"127.0.0.1:{cdp.share_port} — approve Chrome's prompt once "
+                f"(--no-cdp-share to attach directly)"
             )
         print("this server does not own that browser; stopping it detaches without closing Chrome")
     sys.stdout.flush()

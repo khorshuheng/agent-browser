@@ -362,3 +362,25 @@ def _package_version(name: str) -> str | None:
         return importlib.metadata.version(name)
     except importlib.metadata.PackageNotFoundError:
         return None
+
+
+async def resolve_tab(manager: Manager, tab_id: str) -> Tab:
+    """Resolve a tab, recovering once when the browser has gone away.
+
+    Shared by the HTTP routes and the MCP tools. Resolving the tab happens
+    before any command runs, so relaunching here cannot replay a half-applied
+    batch: there is nothing to replay yet.
+    """
+    try:
+        return await manager.ensure_tab(tab_id)
+    except UnknownTab:
+        raise
+    except Exception as error:  # noqa: BLE001 - recover from a closed browser
+        if not is_closed_error(error):
+            raise
+        log.warning("tab resolution hit a closed browser; relaunching")
+        try:
+            await manager.restart("the browser context was gone")
+        except BrowserLaunchError as launch_error:
+            raise BrowserUnavailable(str(launch_error)) from launch_error
+        return await manager.ensure_tab(tab_id)
