@@ -168,6 +168,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--settle-ms", type=int, default=argparse.SUPPRESS)
     parser.add_argument(
+        "--exclude-url",
+        default=argparse.SUPPRESS,
+        metavar="PATTERNS",
+        help=(
+            "comma-separated URL substrings; matching request/response/requestfailed "
+            "events are dropped from event streams and batch deltas"
+        ),
+    )
+    parser.add_argument(
         "--dialog-timeout",
         type=int,
         default=argparse.SUPPRESS,
@@ -238,6 +247,9 @@ def cli_layer(args: argparse.Namespace) -> Layer:
         put("server", "host", passed["host"])
     if "settle_ms" in passed:
         put("server", "settle_ms", passed["settle_ms"])
+    if "exclude_url" in passed:
+        patterns = [p.strip() for p in passed["exclude_url"].split(",") if p.strip()]
+        put("server", "exclude_url_patterns", patterns)
     if "dialog_timeout" in passed:
         put("server", "dialog_timeout_ms", passed["dialog_timeout"])
     if passed.get("debug"):

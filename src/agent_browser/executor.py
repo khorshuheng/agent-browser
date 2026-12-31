@@ -35,9 +35,16 @@ EVENT_MODES = {"none", "summary", "full"}
 
 
 class Executor:
-    def __init__(self, *, default_settle_ms: int = 250, max_settle_ms: int = 5000) -> None:
+    def __init__(
+        self,
+        *,
+        default_settle_ms: int = 250,
+        max_settle_ms: int = 5000,
+        exclude_url_patterns: list[str] | None = None,
+    ) -> None:
         self.default_settle_ms = default_settle_ms
         self.max_settle_ms = max_settle_ms
+        self.exclude_url_patterns = exclude_url_patterns
 
     async def run(
         self,
@@ -125,6 +132,8 @@ class Executor:
 
             events, cursor, _dropped = tab.events.since(cursor)
             events = _for_tab(events, tab)
+            if self.exclude_url_patterns:
+                events = _exclude_urls(events, self.exclude_url_patterns)
 
             entry: dict[str, Any] = {
                 "i": index,
@@ -246,6 +255,18 @@ def _for_tab(events: list[Event], tab: Tab) -> list[Event]:
             continue
         out.append(event)
     return out
+
+
+def _exclude_urls(events: list[Event], patterns: list[str]) -> list[Event]:
+    """Drop network events whose URL contains any excluded substring."""
+    return [
+        event
+        for event in events
+        if not (
+            event["type"] in ("request", "response", "requestfailed")
+            and any(p in (event["data"].get("url") or "") for p in patterns)
+        )
+    ]
 
 
 def _error_payload(error: ActionError) -> dict[str, Any]:

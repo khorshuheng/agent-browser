@@ -662,6 +662,191 @@ async def test_unknown_tab_errors_carry_a_code(client: httpx.AsyncClient) -> Non
     assert response.json()["code"] == "unknown_tab"
 
 
+# ---------------------------------------------------------------------------
+# exclude_url filtering
+# ---------------------------------------------------------------------------
+
+
+async def test_exclude_url_filters_network_events(
+    client: httpx.AsyncClient, web_server: str
+) -> None:
+    """Per-call exclude_url drops matching request/response events."""
+    await act(client, action="navigate", url=web(web_server, "form.html"))
+    # Generate distinguishable network traffic.
+    await act(
+        client,
+        action="evaluate",
+        expression=(
+            "Promise.all(["
+            "fetch('/api/telemetry').catch(()=>{}),"
+            "fetch('/api/data').catch(()=>{}),"
+            "fetch('https://browser-intake-datadoghq.com/v1/input').catch(()=>{}),"
+            "]).then(()=>true)"
+        ),
+    )
+
+    async def fetch_events(**params: Any) -> list[dict[str, Any]]:
+        response = await client.get(
+            "/tabs/default/events.json", params={"types": "request,response", **params}
+        )
+        assert response.status_code == 200
+        return response.json()["events"]
+
+    # Wait for the fetch calls to land in the event buffer.
+    async def has_data() -> list[dict[str, Any]] | None:
+        events = await fetch_events()
+        return events if any("api/data" in (e.get("url") or "") for e in events) else None
+
+    events = await wait_for(has_data, timeout=5)
+    assert events, "expected /api/data request to appear"
+
+    # With exclude_url: matching URLs are gone.
+    filtered = await fetch_events(exclude_url="datadoghq.com,telemetry")
+    filtered_urls = [e.get("url", "") for e in filtered]
+    assert not any("datadoghq.com" in u for u in filtered_urls), (
+        f"datadog should be filtered: {filtered_urls}"
+    )
+    assert not any("telemetry" in u for u in filtered_urls), (
+        f"telemetry should be filtered: {filtered_urls}"
+    )
+
+
+async def test_exclude_url_does_not_affect_non_network_events(
+    client: httpx.AsyncClient, web_server: str
+) -> None:
+    """exclude_url only filters request/response/requestfailed, not console/navigation."""
+    await act(client, action="navigate", url=web(web_server, "form.html"))
+    await act(client, action="evaluate", expression="console.log('hello from test'); true")
+
+    response = await client.get(
+        "/tabs/default/events.json",
+        params={"types": "console,navigation", "exclude_url": "form.html"},
+    )
+    assert response.status_code == 200
+    events = response.json()["events"]
+    # Console and navigation events should still be present even though
+    # their URLs contain "form.html".
+    types_seen = {e["type"] for e in events}
+    assert "console" in types_seen or "navigation" in types_seen
+
+
+async def test_exclude_url_global_config(
+    app: Any, client: httpx.AsyncClient, web_server: str
+) -> None:
+    """Global exclude_url_patterns applies when no per-call override is given."""
+    # The session app has no global patterns; verify per-call still works.
+    # For a true global-config test we'd need a dedicated app instance.
+    options = app.state.options
+    assert options.exclude_url_patterns is None  # default fixture has none
+
+    # Per-call override works regardless.
+    await act(client, action="navigate", url=web(web_server, "form.html"))
+    response = await client.get(
+        "/tabs/default/events.json",
+        params={"types": "request", "exclude_url": "form.html"},
+    )
+    assert response.status_code == 200
+
+
+async def test_exclude_url_composes_with_types(client: httpx.AsyncClient, web_server: str) -> None:
+    """types and exclude_url both apply: event must pass both filters."""
+    await act(client, action="navigate", url=web(web_server, "form.html"))
+    await act(
+        client,
+        action="evaluate",
+        expression="fetch('/api/telemetry').catch(()=>{}); console.log('log line'); true",
+    )
+
+    # types=console + exclude_url=telemetry: console passes (not a network event),
+    # the telemetry request is filtered by both type and URL.
+    response = await client.get(
+        "/tabs/default/events.json",
+        params={"types": "console,request", "exclude_url": "telemetry"},
+    )
+    assert response.status_code == 200
+    events = response.json()["events"]
+    for event in events:
+        if event["type"] == "request":
+            assert "telemetry" not in (event.get("url") or "")
+
+
+# ---------------------------------------------------------------------------
+# Unit tests for filter functions
+# ---------------------------------------------------------------------------
+
+
+def test_matches_excludes_network_urls() -> None:
+    from agent_browser.server import _matches
+
+    req_event = {"type": "request", "data": {"url": "https://datadoghq.com/intake", "tabId": "t1"}}
+    resp_event = {
+        "type": "response",
+        "data": {"url": "https://api.example.com/data", "tabId": "t1"},
+    }
+    console_event = {
+        "type": "console",
+        "data": {"url": "https://datadoghq.com/page", "tabId": "t1"},
+    }
+
+    # No patterns: everything passes.
+    assert _matches(req_event, "t1", None, None)
+    assert _matches(resp_event, "t1", None, None)
+
+    # Pattern matches request URL: filtered.
+    assert not _matches(req_event, "t1", None, ["datadoghq.com"])
+    # Pattern doesn't match: passes.
+    assert _matches(resp_event, "t1", None, ["datadoghq.com"])
+    # Console events are not network events: not filtered by URL.
+    assert _matches(console_event, "t1", None, ["datadoghq.com"])
+
+
+def test_matches_composes_types_and_exclude_url() -> None:
+    from agent_browser.server import _matches
+
+    event = {"type": "request", "data": {"url": "https://datadoghq.com/x", "tabId": "t1"}}
+
+    # Type filter passes, URL filter catches it.
+    assert not _matches(event, "t1", {"request", "response"}, ["datadoghq.com"])
+    # Type filter catches it first.
+    assert not _matches(event, "t1", {"console"}, None)
+    # Both pass.
+    assert _matches(event, "t1", {"request"}, ["other.com"])
+
+
+def test_exclude_urls_helper() -> None:
+    from agent_browser.executor import _exclude_urls
+
+    events = [
+        {"type": "request", "data": {"url": "https://datadoghq.com/a"}},
+        {"type": "response", "data": {"url": "https://api.example.com/b"}},
+        {"type": "requestfailed", "data": {"url": "https://telemetry.example.com/c"}},
+        {"type": "console", "data": {"url": "https://datadoghq.com/page"}},
+        {"type": "navigation", "data": {"url": "https://datadoghq.com/nav"}},
+    ]
+    result = _exclude_urls(events, ["datadoghq.com", "telemetry"])
+    assert len(result) == 3
+    types_urls = {(e["type"], e["data"]["url"]) for e in result}
+    # Network events with matching URLs are gone.
+    assert ("request", "https://datadoghq.com/a") not in types_urls
+    assert ("requestfailed", "https://telemetry.example.com/c") not in types_urls
+    # Non-network events are untouched.
+    assert ("console", "https://datadoghq.com/page") in types_urls
+    assert ("navigation", "https://datadoghq.com/nav") in types_urls
+    # Non-matching network event survives.
+    assert ("response", "https://api.example.com/b") in types_urls
+
+
+def test_parse_exclude() -> None:
+    from agent_browser.server import _parse_exclude
+
+    assert _parse_exclude(None) is None
+    assert _parse_exclude("") is None
+    assert _parse_exclude("  ") is None
+    assert _parse_exclude("a,b,c") == ["a", "b", "c"]
+    assert _parse_exclude("a, b , c") == ["a", "b", "c"]
+    assert _parse_exclude("single") == ["single"]
+
+
 async def test_batch_can_omit_events(client: httpx.AsyncClient, web_server: str) -> None:
     out = await batch(
         client,

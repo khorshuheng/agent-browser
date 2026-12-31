@@ -69,6 +69,7 @@ ENV_MAP: dict[str, tuple[str, ...]] = {
     "AGENT_BROWSER_CDP_URL": ("cdp", "cdp_url"),
     "AGENT_BROWSER_CDP_SHARE": ("cdp", "share"),
     "AGENT_BROWSER_CDP_SHARE_PORT": ("cdp", "share_port"),
+    "AGENT_BROWSER_EXCLUDE_URL": ("server", "exclude_url_patterns"),
 }
 
 Layer = dict[str, Any]
@@ -193,6 +194,7 @@ class ServerOptions:
     event_capacity: int = DEFAULT_EVENT_CAPACITY
     coalesce_ms: int = DEFAULT_COALESCE_MS
     artifact_ttl_s: int = DEFAULT_ARTIFACT_TTL_S
+    exclude_url_patterns: list[str] | None = None
     debug: bool = False
     fail_fast: bool = False
 
@@ -342,6 +344,18 @@ def build_options(merged: Mapping[str, Any]) -> ServerOptions:
             server_values[key] = _expect("server", key, server_values[key], bool)
     if "host" in server_values:
         server_values["host"] = _expect("server", "host", server_values["host"], str)
+    if "exclude_url_patterns" in server_values:
+        raw = server_values["exclude_url_patterns"]
+        if isinstance(raw, str):
+            raw = [p.strip() for p in raw.split(",") if p.strip()]
+        if not isinstance(raw, list):
+            raise ValueError(
+                f"[server] exclude_url_patterns: expected a list or comma-separated string, "
+                f"got {raw!r}"
+            )
+        server_values["exclude_url_patterns"] = [
+            _expect("server", "exclude_url_patterns", p, str) for p in raw
+        ] or None
 
     camoufox_values = dict(merged.get("camoufox", {}))
     for key in (

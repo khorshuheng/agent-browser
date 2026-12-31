@@ -272,9 +272,7 @@ def test_resolve_options_headless_virtual_exclusive(
 
 
 def test_env_layer_cdp_share() -> None:
-    layer = env_layer(
-        {"AGENT_BROWSER_CDP_SHARE": "true", "AGENT_BROWSER_CDP_SHARE_PORT": "9444"}
-    )
+    layer = env_layer({"AGENT_BROWSER_CDP_SHARE": "true", "AGENT_BROWSER_CDP_SHARE_PORT": "9444"})
     assert layer == {"cdp": {"share": True, "share_port": 9444}}
 
 
@@ -307,3 +305,37 @@ def test_build_options_rejects_bad_share_types() -> None:
 def test_applicability_rejects_cdp_share_under_camoufox() -> None:
     with pytest.raises(ValueError, match="cdp"):
         check_applicability("camoufox", ("command line", {"cdp": {"share": True}}))
+
+
+def test_exclude_url_patterns_from_toml() -> None:
+    options = build_options(
+        {"server": {"exclude_url_patterns": ["datadoghq.com", "google-analytics.com"]}}
+    )
+    assert options.exclude_url_patterns == ["datadoghq.com", "google-analytics.com"]
+
+
+def test_exclude_url_patterns_from_env_comma_separated() -> None:
+    layer = env_layer({"AGENT_BROWSER_EXCLUDE_URL": "datadoghq.com, google-analytics.com"})
+    assert layer == {"server": {"exclude_url_patterns": "datadoghq.com, google-analytics.com"}}
+    options = build_options(layer)
+    assert options.exclude_url_patterns == ["datadoghq.com", "google-analytics.com"]
+
+
+def test_exclude_url_patterns_from_cli_flag() -> None:
+    layer = cli_layer(_parse("--exclude-url", "datadoghq.com,google-analytics.com"))
+    assert layer == {"server": {"exclude_url_patterns": ["datadoghq.com", "google-analytics.com"]}}
+
+
+def test_exclude_url_patterns_default_is_none() -> None:
+    options = build_options({})
+    assert options.exclude_url_patterns is None
+
+
+def test_exclude_url_patterns_empty_string_becomes_none() -> None:
+    options = build_options({"server": {"exclude_url_patterns": ""}})
+    assert options.exclude_url_patterns is None
+
+
+def test_exclude_url_patterns_rejects_non_list() -> None:
+    with pytest.raises(ValueError, match="exclude_url_patterns"):
+        build_options({"server": {"exclude_url_patterns": 42}})

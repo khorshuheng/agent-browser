@@ -110,6 +110,7 @@ class EventsJsonQuery(BaseModel):
     cursor: int = Field(default=0, ge=0)
     limit: int = Field(default=200, ge=1, le=1000)
     types: str | None = None
+    exclude_url: str | None = None
 
 
 class EventsQuery(BaseModel):
@@ -117,6 +118,7 @@ class EventsQuery(BaseModel):
 
     cursor: int = Field(default=0, ge=0)
     types: str | None = None
+    exclude_url: str | None = None
 
 
 def strict_query(model: type[BaseModel]) -> Any:
@@ -182,7 +184,10 @@ class ArtifactStore:
 def create_app(options: ServerOptions | None = None) -> FastAPI:
     options = options or ServerOptions()
     manager = Manager(options)
-    executor = Executor(default_settle_ms=options.settle_ms)
+    executor = Executor(
+        default_settle_ms=options.settle_ms,
+        exclude_url_patterns=options.exclude_url_patterns,
+    )
     artifacts = ArtifactStore(options.artifact_ttl_s)
     share_proxy = None
     if options.browser.backend == "cdp" and options.browser.cdp.share:
@@ -497,8 +502,9 @@ def create_app(options: ServerOptions | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         tab = await manager.ensure_tab(tab_id)
         wanted = _types(q.types)
+        exclude = _parse_exclude(q.exclude_url) or options.exclude_url_patterns
         events, last_seq, dropped = manager.events.since(q.cursor)
-        events = [event for event in events if _matches(event, tab.id, wanted)]
+        events = [event for event in events if _matches(event, tab.id, wanted, exclude)]
         page = events[: q.limit]
         next_cursor = int(page[-1]["seq"]) if page else last_seq
         return {
@@ -514,8 +520,9 @@ def create_app(options: ServerOptions | None = None) -> FastAPI:
         tab_id: str, q: EventsQuery = Depends(strict_query(EventsQuery))
     ) -> EventSourceResponse:
         tab = await manager.ensure_tab(tab_id)
+        exclude = _parse_exclude(q.exclude_url) or options.exclude_url_patterns
         return EventSourceResponse(
-            _event_stream(manager.events, q.cursor, tab.id, _types(q.types)),
+            _event_stream(manager.events, q.cursor, tab.id, _types(q.types), exclude),
             ping=15,
         )
 
@@ -523,8 +530,9 @@ def create_app(options: ServerOptions | None = None) -> FastAPI:
     async def all_events(
         q: EventsQuery = Depends(strict_query(EventsQuery)),
     ) -> EventSourceResponse:
+        exclude = _parse_exclude(q.exclude_url) or options.exclude_url_patterns
         return EventSourceResponse(
-            _event_stream(manager.events, q.cursor, None, _types(q.types)),
+            _event_stream(manager.events, q.cursor, None, _types(q.types), exclude),
             ping=15,
         )
 
@@ -567,10 +575,32 @@ def _types(raw: str | None) -> set[str] | None:
     return values or None
 
 
-def _matches(event: Event, tab_id: str | None, types: set[str] | None) -> bool:
+def _parse_exclude(raw: str | None) -> list[str] | None:
+    if not raw:
+        return None
+    values = [part.strip() for part in raw.split(",") if part.strip()]
+    return values or None
+
+
+# Event types whose data carries a URL that exclude_url_patterns can match.
+_NETWORK_EVENT_TYPES = frozenset({"request", "response", "requestfailed"})
+
+
+def _matches(
+    event: Event,
+    tab_id: str | None,
+    types: set[str] | None,
+    exclude_patterns: list[str] | None = None,
+) -> bool:
     if tab_id is not None and event["data"].get("tabId") != tab_id:
         return False
-    return not (types and event["type"] not in types)
+    if types and event["type"] not in types:
+        return False
+    if exclude_patterns and event["type"] in _NETWORK_EVENT_TYPES:
+        url = event["data"].get("url") or ""
+        if any(pattern in url for pattern in exclude_patterns):
+            return False
+    return True
 
 
 async def _event_stream(
@@ -578,6 +608,7 @@ async def _event_stream(
     cursor: int,
     tab_id: str | None,
     types: set[str] | None,
+    exclude_patterns: list[str] | None = None,
 ) -> AsyncIterator[dict[str, str]]:
     # Replay and subscribe without an await in between, so no event can slip
     # through the gap.
@@ -593,7 +624,7 @@ async def _event_stream(
             ),
         }
     for event in events:
-        if _matches(event, tab_id, types):
+        if _matches(event, tab_id, types, exclude_patterns):
             yield _sse(event)
 
     queue = bus.subscribe()
@@ -603,7 +634,7 @@ async def _event_stream(
             coalesced = bool(meta.get("coalesced"))
             if int(event["seq"]) <= last_seq and not coalesced:
                 continue
-            if not _matches(event, tab_id, types):
+            if not _matches(event, tab_id, types, exclude_patterns):
                 continue
             last_seq = max(last_seq, int(event["seq"]))
             yield _sse(event, coalesced=coalesced)
