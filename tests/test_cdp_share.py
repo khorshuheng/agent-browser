@@ -68,6 +68,7 @@ class FakeChrome:
     def __init__(self) -> None:
         self.port = 0
         self.connections = 0
+        self.version_fetches = 0
         self.commands: list[dict[str, Any]] = []
         self.detached: list[str] = []
         self.auto_attach_values: list[bool] = []
@@ -77,6 +78,7 @@ class FakeChrome:
 
         @self.app.get("/json/version")
         async def version() -> dict[str, Any]:
+            state.version_fetches += 1
             return {
                 "Browser": "Fake/1.0",
                 "webSocketDebuggerUrl": f"ws://127.0.0.1:{state.port}/devtools/browser/fake",
@@ -312,6 +314,28 @@ async def test_proxy_initiated_responses_are_never_forwarded() -> None:
                     ), f"proxy response leaked downstream: {message}"
 
 
+async def test_ws_cdp_url_skips_the_http_lookup() -> None:
+    fake = FakeChrome()
+    async with _run_uvicorn(fake.app) as (base_url, port):
+        fake.port = port
+        async with httpx.AsyncClient() as http:
+            ws_url = (await http.get(f"{base_url}/json/version")).json()["webSocketDebuggerUrl"]
+        fetches_before = fake.version_fetches  # the test's own lookup above
+        async with _proxy(ws_url) as proxy:
+            async with _downstream(proxy.port) as ws:
+                response = await _get_version(ws)
+                assert response["result"]["product"] == "Chrome/159.0.0.0"
+            assert fake.connections == 1
+            assert fake.version_fetches == fetches_before  # no HTTP lookup by the proxy
+            assert proxy.status()["upstreamUrl"] == ws_url
+
+
+async def test_ws_cdp_url_without_path_is_rejected() -> None:
+    proxy = CdpShareProxy("ws://127.0.0.1:9222", port=0)
+    with pytest.raises(ValueError, match="webSocketDebuggerUrl"):
+        await proxy._discover_ws_url()
+
+
 # -- integration lane: real headless Chrome through Playwright ----------------
 
 
@@ -340,6 +364,21 @@ async def test_playwright_reconnects_through_the_proxy(cdp_chrome: str, web_serv
             await browser.close()
         assert proxy.status()["upstream"] == "connected"
         assert proxy.status()["upstreamConnects"] == 1
+
+
+async def test_playwright_through_proxy_with_ws_cdp_url(cdp_chrome: str) -> None:
+    async with httpx.AsyncClient() as http:
+        ws_url = (await http.get(f"{cdp_chrome}/json/version")).json()["webSocketDebuggerUrl"]
+    async with _proxy(ws_url) as proxy:
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.connect_over_cdp(
+                f"ws://127.0.0.1:{proxy.port}/devtools/browser", timeout=30_000
+            )
+            assert browser.version
+            await browser.close()
+        assert proxy.status()["upstream"] == "connected"
+        assert proxy.status()["upstreamConnects"] == 1
+        assert proxy.status()["upstreamUrl"] == ws_url
 
 
 # -- server lane: full wiring --------------------------------------------------
@@ -374,3 +413,21 @@ async def test_server_share_mode_health_and_restart(cdp_chrome: str) -> None:
             # And the browser genuinely works through the proxy.
             snapshot = (await client.get("/tabs/default/snapshot")).json()
             assert "nodes" in snapshot
+
+
+async def test_server_accepts_ws_cdp_url_without_share(cdp_chrome: str) -> None:
+    """The plain cdp backend passes a ws:// cdp_url straight to Playwright."""
+    async with httpx.AsyncClient() as http:
+        ws_url = (await http.get(f"{cdp_chrome}/json/version")).json()["webSocketDebuggerUrl"]
+    options = ServerOptions(
+        browser=BrowserOptions(backend="cdp", cdp=CdpOptions(cdp_url=ws_url)),
+        settle_ms=60,
+        dialog_timeout_ms=2_000,
+    )
+    app = create_app(options)
+    async with _run_uvicorn(app) as (base_url, _port):
+        async with httpx.AsyncClient(base_url=base_url, timeout=60) as client:
+            health = (await client.get("/health")).json()
+            assert health["ok"] is True, health
+            assert health["browser"]["cdpUrl"] == ws_url
+            assert "cdpShare" not in health["browser"]

@@ -26,6 +26,7 @@ import logging
 import re
 import time
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 from websockets.asyncio.client import connect as ws_connect
@@ -67,7 +68,7 @@ class CdpShareProxy:
     """Hold one approved upstream CDP websocket and re-serve it on localhost."""
 
     def __init__(self, cdp_url: str, port: int, host: str = "127.0.0.1") -> None:
-        self._cdp_url = cdp_url.rstrip("/")
+        self._cdp_url = cdp_url
         self._host = host
         self._port = port
         self._server: Any = None
@@ -188,10 +189,7 @@ class CdpShareProxy:
             await asyncio.sleep(delay)
         self._upstream_state = "connecting"
         try:
-            async with httpx.AsyncClient(timeout=10.0) as http:
-                response = await http.get(f"{self._cdp_url}/json/version")
-                response.raise_for_status()
-            ws_url = response.json()["webSocketDebuggerUrl"]
+            ws_url = await self._discover_ws_url()
             log.info(
                 "opening upstream CDP websocket %s — if Chrome shows an "
                 "'Allow remote debugging?' dialog, approve it once",
@@ -218,6 +216,28 @@ class CdpShareProxy:
         self._retry_after = 0.0
         self._pump_task = asyncio.create_task(self._pump(upstream))
         log.info("upstream CDP connection established; re-attaches will not prompt again")
+
+    async def _discover_ws_url(self) -> str:
+        """The upstream browser websocket URL.
+
+        A ``ws://`` or ``wss://`` ``cdp_url`` already is that URL — the same
+        convention as Playwright's ``connect_over_cdp`` — and is used as-is,
+        skipping the HTTP lookup. Anything else is an HTTP(S) endpoint whose
+        ``/json/version`` declares the websocket URL.
+        """
+        parsed = urlparse(self._cdp_url)
+        if parsed.scheme in ("ws", "wss"):
+            if not parsed.path or parsed.path == "/":
+                raise ValueError(
+                    f"cdp_url {self._cdp_url!r} is a websocket URL without a path; "
+                    "pass the full browser websocket URL (the webSocketDebuggerUrl "
+                    "from /json/version)"
+                )
+            return self._cdp_url
+        async with httpx.AsyncClient(timeout=10.0) as http:
+            response = await http.get(f"{self._cdp_url.rstrip('/')}/json/version")
+            response.raise_for_status()
+        return response.json()["webSocketDebuggerUrl"]
 
     async def _close_upstream(self) -> None:
         upstream, self._upstream = self._upstream, None

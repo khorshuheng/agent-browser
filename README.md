@@ -161,6 +161,12 @@ With `cdp`, the API acts on *your* Chrome: `DELETE /tabs/:id`, dialog
 auto-dismiss and `closeOverlays` affect the tabs you see. `/health` reports
 which backend is live (`browser.backend`, `browser.name`).
 
+`--cdp-url` takes an `http(s)://` endpoint — the browser websocket URL is
+discovered via `/json/version` — or a full `ws(s)://` browser websocket URL
+(the `webSocketDebuggerUrl` from `/json/version`), which is used directly
+with no HTTP lookup. The latter works with and without `--cdp-share`, and is
+handy when you already know the URL or only the websocket is reachable.
+
 ### Chrome's per-connection consent prompt (M144+) and `--cdp-share`
 
 Chrome M144+ asks you to approve **every new websocket connection** to the

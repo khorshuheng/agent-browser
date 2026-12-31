@@ -66,7 +66,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--cdp-url",
         default=argparse.SUPPRESS,
-        help="CDP endpoint of the Chrome to attach to (backend=cdp only)",
+        help=(
+            "CDP endpoint of the Chrome to attach to: http(s):// for /json/version "
+            "discovery, or a full ws(s):// browser websocket URL used as-is "
+            "(backend=cdp only)"
+        ),
     )
     parser.add_argument(
         "--cdp-share",
