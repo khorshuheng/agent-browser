@@ -32,11 +32,11 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import Body, FastAPI, HTTPException, Query, Request
+from fastapi import Body, Depends, FastAPI, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sse_starlette.sse import EventSourceResponse
 
 from .actions import ActionError, list_actions
@@ -77,6 +77,63 @@ class DialogRequest(BaseModel):
 
     accept: bool = True
     prompt_text: str | None = Field(default=None, alias="promptText")
+
+
+# ---------------------------------------------------------------------------
+# Query parameters
+# ---------------------------------------------------------------------------
+
+
+class NoQuery(BaseModel):
+    """Sentinel for routes that accept no query parameters."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class HealthQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    challenges: bool = False
+
+
+class SnapshotQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    maxNodes: int = Field(default=250, ge=1, le=2000)
+    scope: str | None = None
+    includeText: bool = True
+
+
+class EventsJsonQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    cursor: int = Field(default=0, ge=0)
+    limit: int = Field(default=200, ge=1, le=1000)
+    types: str | None = None
+
+
+class EventsQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    cursor: int = Field(default=0, ge=0)
+    types: str | None = None
+
+
+def strict_query(model: type[BaseModel]) -> Any:
+    """Validate query params against a Pydantic model, rejecting unknown keys.
+
+    FastAPI filters query params against a model's fields before construction,
+    so ``extra="forbid"`` alone never sees unknown keys. This dependency passes
+    the raw query dict to the model so Pydantic rejects extras itself.
+    """
+
+    async def dependency(request: Request) -> BaseModel:
+        try:
+            return model.model_validate(dict(request.query_params))
+        except ValidationError as e:
+            raise RequestValidationError(e.errors()) from e
+
+    return dependency
 
 
 # ---------------------------------------------------------------------------
@@ -242,7 +299,7 @@ def create_app(options: ServerOptions | None = None) -> FastAPI:
     # -- discovery ---------------------------------------------------------
 
     @app.get("/")
-    async def index() -> dict[str, Any]:
+    async def index(_: NoQuery = Depends(strict_query(NoQuery))) -> dict[str, Any]:
         return {
             "name": "agent-browser",
             "browser": "camoucat" if options.browser.backend == "camoufox" else "chrome",
@@ -268,9 +325,9 @@ def create_app(options: ServerOptions | None = None) -> FastAPI:
         }
 
     @app.get("/health")
-    async def health(challenges: bool = Query(default=False)) -> dict[str, Any]:
+    async def health(q: HealthQuery = Depends(strict_query(HealthQuery))) -> dict[str, Any]:
         body = await manager.health()
-        if challenges and body.get("ok"):
+        if q.challenges and body.get("ok"):
             tabs = list(manager.tabs.items())
             results = await asyncio.gather(
                 *(tab.challenge() for _tab_id, tab in tabs),
@@ -284,7 +341,7 @@ def create_app(options: ServerOptions | None = None) -> FastAPI:
         return body
 
     @app.get("/actions")
-    async def actions_catalog() -> dict[str, Any]:
+    async def actions_catalog(_: NoQuery = Depends(strict_query(NoQuery))) -> dict[str, Any]:
         return {
             "actions": list_actions(),
             "usage": {
@@ -299,7 +356,7 @@ def create_app(options: ServerOptions | None = None) -> FastAPI:
         }
 
     @app.post("/browser/restart")
-    async def restart_browser() -> dict[str, Any]:
+    async def restart_browser(_: NoQuery = Depends(strict_query(NoQuery))) -> dict[str, Any]:
         """Restore a usable browser, dropping every tab.
 
         This is the recovery path for ``code: "browser_closed"``. On the
@@ -323,22 +380,27 @@ def create_app(options: ServerOptions | None = None) -> FastAPI:
     # -- tabs --------------------------------------------------------------
 
     @app.get("/tabs")
-    async def list_tabs() -> dict[str, Any]:
+    async def list_tabs(_: NoQuery = Depends(strict_query(NoQuery))) -> dict[str, Any]:
         return {"tabs": await manager.list_tabs(), "default": manager.mru_id}
 
     @app.post("/tabs", status_code=201)
-    async def create_tab(body: NewTabRequest | None = None) -> dict[str, Any]:
+    async def create_tab(
+        _: NoQuery = Depends(strict_query(NoQuery)),
+        body: NewTabRequest | None = None,
+    ) -> dict[str, Any]:
         tab = await manager.new_tab(body.url if body else "about:blank")
         return {"id": tab.id, "url": tab.url, "title": await tab.title()}
 
     @app.delete("/tabs/{tab_id}")
-    async def delete_tab(tab_id: str) -> dict[str, Any]:
+    async def delete_tab(
+        tab_id: str, _: NoQuery = Depends(strict_query(NoQuery))
+    ) -> dict[str, Any]:
         resolved = await manager.ensure_tab(tab_id)
         await manager.close_tab(resolved.id)
         return {"closed": resolved.id}
 
     @app.post("/tabs/{tab_id}/focus")
-    async def focus_tab(tab_id: str) -> dict[str, Any]:
+    async def focus_tab(tab_id: str, _: NoQuery = Depends(strict_query(NoQuery))) -> dict[str, Any]:
         tab = await manager.focus_tab(tab_id)
         return {"focused": True, "id": tab.id, "url": tab.url}
 
@@ -346,24 +408,25 @@ def create_app(options: ServerOptions | None = None) -> FastAPI:
 
     @app.get("/tabs/{tab_id}/snapshot")
     async def snapshot(
-        tab_id: str,
-        max_nodes: int = Query(default=250, alias="maxNodes", ge=1, le=2000),
-        scope: str | None = Query(default=None),
-        include_text: bool = Query(default=True, alias="includeText"),
+        tab_id: str, q: SnapshotQuery = Depends(strict_query(SnapshotQuery))
     ) -> dict[str, Any]:
         tab = await manager.ensure_tab(tab_id)
         async with tab.lock:
             return await tab.snapshot(
-                {"maxNodes": max_nodes, "scope": scope, "includeText": include_text}
+                {"maxNodes": q.maxNodes, "scope": q.scope, "includeText": q.includeText}
             )
 
     @app.get("/tabs/{tab_id}/challenge")
-    async def challenge(tab_id: str) -> dict[str, Any]:
+    async def challenge(tab_id: str, _: NoQuery = Depends(strict_query(NoQuery))) -> dict[str, Any]:
         tab = await manager.ensure_tab(tab_id)
         return {"id": tab.id, "url": tab.url, "challenge": await tab.challenge()}
 
     @app.post("/tabs/{tab_id}/act")
-    async def act(tab_id: str, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    async def act(
+        tab_id: str,
+        _: NoQuery = Depends(strict_query(NoQuery)),
+        body: dict[str, Any] = Body(...),
+    ) -> dict[str, Any]:
         tab = await _resolve_tab(manager, tab_id)
         async with tab.lock:
             out = await executor.run(
@@ -384,7 +447,11 @@ def create_app(options: ServerOptions | None = None) -> FastAPI:
         return artifacts.stow(payload)
 
     @app.post("/tabs/{tab_id}/batch")
-    async def batch(tab_id: str, body: BatchRequest) -> dict[str, Any]:
+    async def batch(
+        tab_id: str,
+        _: NoQuery = Depends(strict_query(NoQuery)),
+        body: BatchRequest = Body(...),
+    ) -> dict[str, Any]:
         if len(body.commands) > MAX_BATCH:
             raise ActionError(
                 f"too many commands ({len(body.commands)}); max {MAX_BATCH} per batch",
@@ -406,12 +473,18 @@ def create_app(options: ServerOptions | None = None) -> FastAPI:
     # -- dialogs -----------------------------------------------------------
 
     @app.get("/tabs/{tab_id}/dialog")
-    async def get_dialog(tab_id: str) -> dict[str, Any]:
+    async def get_dialog(
+        tab_id: str, _: NoQuery = Depends(strict_query(NoQuery))
+    ) -> dict[str, Any]:
         tab = await manager.ensure_tab(tab_id)
         return {"id": tab.id, "dialog": tab.pending_dialog}
 
     @app.post("/tabs/{tab_id}/dialog")
-    async def post_dialog(tab_id: str, body: DialogRequest) -> dict[str, Any]:
+    async def post_dialog(
+        tab_id: str,
+        _: NoQuery = Depends(strict_query(NoQuery)),
+        body: DialogRequest = Body(...),
+    ) -> dict[str, Any]:
         tab = await manager.ensure_tab(tab_id)
         async with tab.lock:
             return await tab.handle_dialog(accept=body.accept, prompt_text=body.prompt_text)
@@ -420,16 +493,13 @@ def create_app(options: ServerOptions | None = None) -> FastAPI:
 
     @app.get("/tabs/{tab_id}/events.json")
     async def events_json(
-        tab_id: str,
-        cursor: int = Query(default=0, ge=0),
-        limit: int = Query(default=200, ge=1, le=1000),
-        types: str | None = Query(default=None),
+        tab_id: str, q: EventsJsonQuery = Depends(strict_query(EventsJsonQuery))
     ) -> dict[str, Any]:
         tab = await manager.ensure_tab(tab_id)
-        wanted = _types(types)
-        events, last_seq, dropped = manager.events.since(cursor)
+        wanted = _types(q.types)
+        events, last_seq, dropped = manager.events.since(q.cursor)
         events = [event for event in events if _matches(event, tab.id, wanted)]
-        page = events[:limit]
+        page = events[: q.limit]
         next_cursor = int(page[-1]["seq"]) if page else last_seq
         return {
             "cursor": next_cursor,
@@ -441,30 +511,29 @@ def create_app(options: ServerOptions | None = None) -> FastAPI:
 
     @app.get("/tabs/{tab_id}/events")
     async def events_sse(
-        tab_id: str,
-        cursor: int = Query(default=0, ge=0),
-        types: str | None = Query(default=None),
+        tab_id: str, q: EventsQuery = Depends(strict_query(EventsQuery))
     ) -> EventSourceResponse:
         tab = await manager.ensure_tab(tab_id)
         return EventSourceResponse(
-            _event_stream(manager.events, cursor, tab.id, _types(types)),
+            _event_stream(manager.events, q.cursor, tab.id, _types(q.types)),
             ping=15,
         )
 
     @app.get("/events")
     async def all_events(
-        cursor: int = Query(default=0, ge=0),
-        types: str | None = Query(default=None),
+        q: EventsQuery = Depends(strict_query(EventsQuery)),
     ) -> EventSourceResponse:
         return EventSourceResponse(
-            _event_stream(manager.events, cursor, None, _types(types)),
+            _event_stream(manager.events, q.cursor, None, _types(q.types)),
             ping=15,
         )
 
     # -- artifacts ---------------------------------------------------------
 
     @app.get("/artifacts/{artifact_id}")
-    async def get_artifact(artifact_id: str) -> Response:
+    async def get_artifact(
+        artifact_id: str, _: NoQuery = Depends(strict_query(NoQuery))
+    ) -> Response:
         artifact = artifacts.get(artifact_id)
         if artifact is None:
             raise HTTPException(status_code=404, detail="artifact not found or expired")

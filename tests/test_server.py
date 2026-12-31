@@ -369,6 +369,38 @@ async def test_invalid_batch_is_rejected(client: httpx.AsyncClient) -> None:
     assert "error" in response.json()
 
 
+async def test_unknown_query_param_is_rejected(client: httpx.AsyncClient) -> None:
+    # Route with known params rejects unknown ones.
+    response = await client.get("/tabs/default/snapshot", params={"bogus": "1"})
+    assert response.status_code == 422
+    body = response.json()
+    assert body["error"] == "invalid request"
+    assert any("bogus" in str(detail) for detail in body["details"])
+
+    # Route with no params rejects all of them.
+    response = await client.get("/health", params={"bogus": "1"})
+    assert response.status_code == 422
+
+    # Known params still work.
+    response = await client.get(
+        "/tabs/default/snapshot", params={"maxNodes": 10, "includeText": False}
+    )
+    assert response.status_code == 200
+
+    response = await client.get("/health", params={"challenges": True})
+    assert response.status_code == 200
+
+    # Events routes accept their known params.
+    response = await client.get(
+        "/tabs/default/events.json", params={"cursor": 0, "limit": 5, "types": "console"}
+    )
+    assert response.status_code == 200
+
+    # But reject unknown ones.
+    response = await client.get("/tabs/default/events.json", params={"nope": "1"})
+    assert response.status_code == 422
+
+
 async def test_unknown_tab_is_404(client: httpx.AsyncClient) -> None:
     response = await client.get("/tabs/t999/snapshot")
     assert response.status_code == 404
