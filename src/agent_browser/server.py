@@ -119,6 +119,10 @@ class EventsJsonQuery(BaseModel):
     types: str | None = None
     exclude_url: str | None = None
     exclude_console_level: str | None = None
+    url_contains: str | None = None
+    method: str | None = None
+    status: str | None = None
+    resource_type: str | None = None
 
 
 class EventsQuery(BaseModel):
@@ -129,6 +133,10 @@ class EventsQuery(BaseModel):
     types: str | None = None
     exclude_url: str | None = None
     exclude_console_level: str | None = None
+    url_contains: str | None = None
+    method: str | None = None
+    status: str | None = None
+    resource_type: str | None = None
 
 
 def strict_query(model: type[BaseModel]) -> Any:
@@ -524,6 +532,15 @@ def create_app(options: ServerOptions | None = None) -> FastAPI:
         wanted = _types(q.types)
         exclude = _parse_exclude(q.exclude_url) or options.exclude_url_patterns
         no_console = _levels(q.exclude_console_level) or _level_set(options.exclude_console_levels)
+        methods = _types(q.method)
+        status_pred = _parse_status_filter(q.status)
+        resource_types = _types(q.resource_type)
+
+        def match(e: Event) -> bool:
+            return _matches(
+                e, tab.id, wanted, exclude, no_console,
+                q.url_contains, methods, status_pred, resource_types,
+            )
 
         if q.tail is not None or q.cursor is None:
             # Tail mode: the most recent events, newest first. This is the
@@ -531,7 +548,7 @@ def create_app(options: ServerOptions | None = None) -> FastAPI:
             # "what just happened", not the entire retained buffer.
             n = q.tail if q.tail is not None else DEFAULT_TAIL
             all_events, last_seq, dropped = manager.events.since(0)
-            matched = [e for e in all_events if _matches(e, tab.id, wanted, exclude, no_console)]
+            matched = [e for e in all_events if match(e)]
             page = list(reversed(matched[-n:]))
             next_cursor = int(page[0]["seq"]) if page else last_seq
             return {
@@ -545,7 +562,7 @@ def create_app(options: ServerOptions | None = None) -> FastAPI:
 
         # Cursor mode: events since the cursor, oldest first (chronological).
         events, last_seq, dropped = manager.events.since(q.cursor)
-        events = [event for event in events if _matches(event, tab.id, wanted, exclude, no_console)]
+        events = [event for event in events if match(event)]
         page = events[: q.limit]
         next_cursor = int(page[-1]["seq"]) if page else last_seq
         return {
@@ -573,6 +590,10 @@ def create_app(options: ServerOptions | None = None) -> FastAPI:
                 exclude,
                 tail=q.tail,
                 exclude_console_levels=no_console,
+                url_contains=q.url_contains,
+                methods=_types(q.method),
+                status_predicate=_parse_status_filter(q.status),
+                resource_types=_types(q.resource_type),
             ),
             ping=15,
         )
@@ -592,6 +613,10 @@ def create_app(options: ServerOptions | None = None) -> FastAPI:
                 exclude,
                 tail=q.tail,
                 exclude_console_levels=no_console,
+                url_contains=q.url_contains,
+                methods=_types(q.method),
+                status_predicate=_parse_status_filter(q.status),
+                resource_types=_types(q.resource_type),
             ),
             ping=15,
         )
@@ -656,21 +681,66 @@ def _parse_exclude(raw: str | None) -> list[str] | None:
 _NETWORK_EVENT_TYPES = frozenset({"request", "response", "requestfailed"})
 
 
+def _parse_status_filter(raw: str | None) -> callable | None:
+    """Parse a status filter string into a predicate function.
+
+    Supports: exact code ("200"), class ("4xx"), comparison (">=400", "<300").
+    """
+    if not raw:
+        return None
+    raw = raw.strip()
+    if raw.endswith("xx") and raw[:1].isdigit():
+        prefix = raw[0]
+        return lambda s: str(s).startswith(prefix)
+    if raw.startswith(">="):
+        threshold = int(raw[2:])
+        return lambda s: s is not None and s >= threshold
+    if raw.startswith("<="):
+        threshold = int(raw[2:])
+        return lambda s: s is not None and s <= threshold
+    if raw.startswith(">"):
+        threshold = int(raw[1:])
+        return lambda s: s is not None and s > threshold
+    if raw.startswith("<"):
+        threshold = int(raw[1:])
+        return lambda s: s is not None and s < threshold
+    try:
+        code = int(raw)
+        return lambda s: s == code
+    except ValueError:
+        return None
+
+
 def _matches(
     event: Event,
     tab_id: str | None,
     types: set[str] | None,
     exclude_patterns: list[str] | None = None,
     exclude_console_levels: set[str] | None = None,
+    url_contains: str | None = None,
+    methods: set[str] | None = None,
+    status_predicate: callable | None = None,
+    resource_types: set[str] | None = None,
 ) -> bool:
     if tab_id is not None and event["data"].get("tabId") != tab_id:
         return False
     if types and event["type"] not in types:
         return False
-    if exclude_patterns and event["type"] in _NETWORK_EVENT_TYPES:
+    is_network = event["type"] in _NETWORK_EVENT_TYPES
+    if is_network:
         url = event["data"].get("url") or ""
-        if any(pattern in url for pattern in exclude_patterns):
+        if exclude_patterns and any(pattern in url for pattern in exclude_patterns):
             return False
+        if url_contains and url_contains not in url:
+            return False
+        if methods and (event["data"].get("method") or "").upper() not in methods:
+            return False
+        if resource_types and (event["data"].get("resourceType") or "") not in resource_types:
+            return False
+        if status_predicate is not None:
+            status = event["data"].get("status")
+            if status is None or not status_predicate(status):
+                return False
     if exclude_console_levels and event["type"] == "console":
         if (event["data"].get("level") or "") in exclude_console_levels:
             return False
@@ -685,6 +755,10 @@ async def _event_stream(
     exclude_patterns: list[str] | None = None,
     tail: int | None = None,
     exclude_console_levels: set[str] | None = None,
+    url_contains: str | None = None,
+    methods: set[str] | None = None,
+    status_predicate: callable | None = None,
+    resource_types: set[str] | None = None,
 ) -> AsyncIterator[dict[str, str]]:
     # Replay and subscribe without an await in between, so no event can slip
     # through the gap.
@@ -695,7 +769,10 @@ async def _event_stream(
         matched = [
             e
             for e in all_events
-            if _matches(e, tab_id, types, exclude_patterns, exclude_console_levels)
+            if _matches(
+                e, tab_id, types, exclude_patterns, exclude_console_levels,
+                url_contains, methods, status_predicate, resource_types,
+            )
         ]
         events = matched[-tail:]
         cursor = 0
@@ -706,7 +783,10 @@ async def _event_stream(
         events = [
             e
             for e in events
-            if _matches(e, tab_id, types, exclude_patterns, exclude_console_levels)
+            if _matches(
+                e, tab_id, types, exclude_patterns, exclude_console_levels,
+                url_contains, methods, status_predicate, resource_types,
+            )
         ]
     if dropped:
         yield {
@@ -728,7 +808,10 @@ async def _event_stream(
             coalesced = bool(meta.get("coalesced"))
             if int(event["seq"]) <= last_seq and not coalesced:
                 continue
-            if not _matches(event, tab_id, types, exclude_patterns, exclude_console_levels):
+            if not _matches(
+                event, tab_id, types, exclude_patterns, exclude_console_levels,
+                url_contains, methods, status_predicate, resource_types,
+            ):
                 continue
             last_seq = max(last_seq, int(event["seq"]))
             yield _sse(event, coalesced=coalesced)

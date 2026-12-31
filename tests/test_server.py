@@ -262,6 +262,127 @@ async def test_network_events(client: httpx.AsyncClient, web_server: str) -> Non
     assert any(event["type"] == "response" and event.get("status") == 200 for event in events)
 
 
+async def test_network_filter_url_contains(client: httpx.AsyncClient, web_server: str) -> None:
+    await act(client, action="navigate", url=web(web_server, "form.html"))
+
+    async def seen() -> list[dict[str, Any]] | None:
+        response = await client.get(
+            "/tabs/default/events.json",
+            params={"types": "request,response", "url_contains": "form.html"},
+        )
+        events = response.json()["events"]
+        return events or None
+
+    events = await wait_for(seen)
+    assert events
+    for event in events:
+        assert "form.html" in event.get("url", ""), f"unexpected URL: {event.get('url')}"
+
+    # Filter that matches nothing
+    response = await client.get(
+        "/tabs/default/events.json",
+        params={"types": "request,response", "url_contains": "nonexistent-xyz"},
+    )
+    assert len(response.json()["events"]) == 0
+
+
+async def test_network_filter_method(client: httpx.AsyncClient, web_server: str) -> None:
+    await act(client, action="navigate", url=web(web_server, "form.html"))
+
+    async def seen() -> list[dict[str, Any]] | None:
+        response = await client.get(
+            "/tabs/default/events.json",
+            params={"types": "request,response", "method": "GET"},
+        )
+        events = response.json()["events"]
+        return events or None
+
+    events = await wait_for(seen)
+    assert events
+    for event in events:
+        assert event.get("method", "").upper() == "GET", f"unexpected method: {event.get('method')}"
+
+
+async def test_network_filter_status(client: httpx.AsyncClient, web_server: str) -> None:
+    await act(client, action="navigate", url=web(web_server, "form.html"))
+
+    async def seen() -> list[dict[str, Any]] | None:
+        response = await client.get(
+            "/tabs/default/events.json",
+            params={"types": "response", "status": "200"},
+        )
+        events = response.json()["events"]
+        return events or None
+
+    events = await wait_for(seen)
+    assert events
+    for event in events:
+        assert event.get("status") == 200, f"unexpected status: {event.get('status')}"
+
+    # Status class filter: 2xx
+    response = await client.get(
+        "/tabs/default/events.json",
+        params={"types": "response", "status": "2xx"},
+    )
+    events = response.json()["events"]
+    for event in events:
+        status = event.get("status")
+        assert status is not None and 200 <= status < 300, f"unexpected status: {status}"
+
+    # Comparison filter: >=400
+    response = await client.get(
+        "/tabs/default/events.json",
+        params={"types": "response", "status": ">=400"},
+    )
+    events = response.json()["events"]
+    for event in events:
+        status = event.get("status")
+        assert status is not None and status >= 400, f"unexpected status: {status}"
+
+
+async def test_network_filter_resource_type(client: httpx.AsyncClient, web_server: str) -> None:
+    await act(client, action="navigate", url=web(web_server, "form.html"))
+
+    async def seen() -> list[dict[str, Any]] | None:
+        response = await client.get(
+            "/tabs/default/events.json",
+            params={"types": "request,response", "resource_type": "document"},
+        )
+        events = response.json()["events"]
+        return events or None
+
+    events = await wait_for(seen)
+    assert events
+    for event in events:
+        assert event.get("resourceType") == "document", (
+            f"unexpected resourceType: {event.get('resourceType')}"
+        )
+
+
+async def test_network_filter_combined(client: httpx.AsyncClient, web_server: str) -> None:
+    await act(client, action="navigate", url=web(web_server, "form.html"))
+
+    async def seen() -> list[dict[str, Any]] | None:
+        response = await client.get(
+            "/tabs/default/events.json",
+            params={
+                "types": "response",
+                "method": "GET",
+                "status": "200",
+                "url_contains": "form.html",
+            },
+        )
+        events = response.json()["events"]
+        return events or None
+
+    events = await wait_for(seen)
+    assert events
+    for event in events:
+        assert event.get("method", "").upper() == "GET"
+        assert event.get("status") == 200
+        assert "form.html" in event.get("url", "")
+
+
 async def test_stale_ref_returns_fresh_snapshot(client: httpx.AsyncClient, web_server: str) -> None:
     await act(client, action="navigate", url=web(web_server, "form.html"))
     snap = await snapshot(client)
