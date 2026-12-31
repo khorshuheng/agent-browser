@@ -1,7 +1,7 @@
 """Action vocabulary implemented with Playwright locators.
 
 Actions accept either a ``ref`` from a snapshot or a CSS ``selector``. Playwright
-dispatches input through Juggler, so Camoufox sees native input events rather
+dispatches input through Juggler, so Camoucat sees native input events rather
 than synthetic DOM calls.
 """
 
@@ -11,6 +11,7 @@ import asyncio
 import base64
 import inspect
 import mimetypes
+import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,8 @@ from .session import DialogError, NoDialogError, Tab
 
 DEFAULT_TIMEOUT = 15_000
 MAX_WAIT_MS = 60_000
+SCROLL_WHEEL_TIMEOUT_MS = 3_000
+SCROLL_FALLBACK_TIMEOUT_MS = 5_000
 
 
 class ActionError(RuntimeError):
@@ -388,12 +391,45 @@ async def scroll(tab: Tab, params: dict[str, Any]) -> dict[str, Any]:
         await _locator_action(
             locator.scroll_into_view_if_needed(timeout=_timeout(params)), selector
         )
-    else:
+        return await tab.scroll_position()
+
+    dx = float(params.get("dx") or 0)
+    dy = float(params.get("dy") or 0)
+    mode = str(params.get("mode") or "auto").lower()
+    wheel_timeout_ms = _timeout(
+        {"timeoutMs": params.get("wheelTimeoutMs", SCROLL_WHEEL_TIMEOUT_MS)}
+    )
+    fallback = mode == "js"
+
+    if not fallback:
         try:
-            await tab.page.mouse.wheel(float(params.get("dx") or 0), float(params.get("dy") or 0))
+            await asyncio.wait_for(tab.page.mouse.wheel(dx, dy), timeout=wheel_timeout_ms / 1000)
+        except asyncio.TimeoutError as error:
+            if mode == "wheel":
+                raise ActionError(
+                    f"scroll timed out after {wheel_timeout_ms}ms", code="timeout"
+                ) from error
+            fallback = True
+        except PlaywrightError as error:
+            if mode == "wheel":
+                raise ActionError(f"scroll failed: {error}", code="scroll_failed") from error
+            fallback = True
+
+    if fallback:
+        try:
+            await tab.evaluate_fn(
+                f"window.scrollBy({dx!r}, {dy!r})",
+                timeout_ms=_timeout(params, SCROLL_FALLBACK_TIMEOUT_MS),
+            )
+        except asyncio.TimeoutError as error:
+            raise ActionError("scroll fallback timed out", code="timeout") from error
         except PlaywrightError as error:
             raise ActionError(f"scroll failed: {error}", code="scroll_failed") from error
-    return await tab.scroll_position()
+
+    position = await tab.scroll_position()
+    if fallback and isinstance(position, dict):
+        return {**position, "fallback": "js"}
+    return position
 
 
 async def check(tab: Tab, params: dict[str, Any]) -> dict[str, Any]:
@@ -683,10 +719,18 @@ FIND_OVERLAY_JS = r"""
   };
   const visible = (el) => {
     if (!el || el.disabled) return false;
+    if (el.hasAttribute('data-cf-dismiss-done')) return false;
     const cs = getComputedStyle(el);
     if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') return false;
     const r = el.getBoundingClientRect();
-    return r.width > 0 && r.height > 0;
+    if (r.width <= 0 || r.height <= 0) return false;
+    // Must actually intersect the viewport. Accessibility "skip to main
+    // content" links live off-screen at negative x with non-zero boxes, and
+    // their header ancestor matches the overlay regex below; clicking them
+    // never dismisses anything, so a call used to spin the whole max-click
+    // budget on one of them.
+    return (r.bottom > 0 && r.right > 0
+            && r.top < window.innerHeight && r.left < window.innerWidth);
   };
   const nameOf = (el) => (
     el.getAttribute('aria-label') || el.getAttribute('title') ||
@@ -714,9 +758,18 @@ FIND_OVERLAY_JS = r"""
     const name = nameOf(el);
     const matched = labels.some((label) => name === label || name.includes(label));
     if (!matched) continue;
+    // An in-page jump link is navigation, not a dismissal, whatever it is
+    // nested inside.
+    if (/^skip (to|navigation|content)\b/.test(name)) continue;
     if (!overlayish(el) && !dialogs.some((dialog) => dialog.contains(el))) continue;
     el.setAttribute('data-cf-dismiss', '1');
-    return { found: true, label: name, tag: el.tagName };
+    // Decide force up front from a hit test, so the click below is attempted
+    // exactly once: retrying after a dispatched-but-timed-out click fires a
+    // second click on the same control.
+    const r = el.getBoundingClientRect();
+    const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    const covered = !(hit && (hit === el || el.contains(hit) || hit.contains(el)));
+    return { found: true, label: name, tag: el.tagName, covered };
   }
   return { found: false };
 }
@@ -749,6 +802,17 @@ async def close_overlays(tab: Tab, params: dict[str, Any]) -> dict[str, Any]:
         labels.extend(COOKIE_ACCEPT_LABELS)
     max_clicks = max(0, min(int(params.get("max") or 5), 20))
     clicked: list[str] = []
+    try:
+        # Within-call dedupe markers are reset, so a control that the click did
+        # not remove is clicked once and then skipped, instead of burning the
+        # whole budget on it.
+        await tab.evaluate_fn(
+            "() => document.querySelectorAll('[data-cf-dismiss-done]').forEach("
+            "(el) => el.removeAttribute('data-cf-dismiss-done'))",
+            timeout_ms=3_000,
+        )
+    except Exception:  # noqa: BLE001 - overlay cleanup is best effort
+        pass
     for _ in range(max_clicks):
         try:
             found = await tab.evaluate_fn(
@@ -760,14 +824,10 @@ async def close_overlays(tab: Tab, params: dict[str, Any]) -> dict[str, Any]:
             break
         control = tab.page.locator('[data-cf-dismiss="1"]').first
         handled = False
-        for attempt in (False, True):
-            try:
-                await control.click(timeout=2_000, force=attempt)
-                handled = True
-                break
-            except PlaywrightError:
-                continue
-        if not handled:
+        try:
+            await control.click(timeout=1_500, force=bool(found.get("covered")))
+            handled = True
+        except PlaywrightError:
             try:
                 await control.evaluate("(el) => el.click()")
                 handled = True
@@ -775,7 +835,8 @@ async def close_overlays(tab: Tab, params: dict[str, Any]) -> dict[str, Any]:
                 handled = False
         await tab.evaluate_fn(
             "() => document.querySelectorAll('[data-cf-dismiss]').forEach("
-            "(el) => el.removeAttribute('data-cf-dismiss'))",
+            "(el) => { el.setAttribute('data-cf-dismiss-done', '1'); "
+            "el.removeAttribute('data-cf-dismiss'); })",
             timeout_ms=3_000,
         )
         if not handled:
@@ -965,17 +1026,49 @@ async def history(tab: Tab, params: dict[str, Any]) -> dict[str, Any]:
     if direction not in ("back", "forward"):
         raise ActionError('history direction must be "back" or "forward"', code="bad_request")
     timeout = _timeout(params, 30_000)
+    before = tab.url
     try:
+        # "commit" returns as soon as the navigation is requested. Over CDP,
+        # Playwright never receives load lifecycle events for history
+        # navigations, so waiting for "load" here hangs until the timeout even
+        # though the navigation succeeds; the readyState poll below provides
+        # the settle on every backend instead.
         response = (
-            await tab.page.go_back(wait_until="load", timeout=timeout)
+            await tab.page.go_back(wait_until="commit", timeout=timeout)
             if direction == "back"
-            else await tab.page.go_forward(wait_until="load", timeout=timeout)
+            else await tab.page.go_forward(wait_until="commit", timeout=timeout)
         )
     except PlaywrightTimeoutError as error:
         raise ActionError(f"history {direction} timed out", code="timeout") from error
-    if response is None:
+    if response is None and tab.url == before:
+        # Over CDP, go_back/go_forward also return None when the navigation
+        # happened (no Response object is synthesized for history entries), so
+        # the response alone cannot detect "no history entry": only an
+        # unchanged URL does. Edge: a history entry with the identical URL
+        # would be misreported here.
         raise ActionError(f"no {direction} history entry", code="no_history")
+    await _wait_for_document_load(tab, timeout)
     return {"url": tab.url}
+
+
+async def _wait_for_document_load(tab: Tab, timeout_ms: int) -> None:
+    """Poll ``document.readyState`` until the document is loaded.
+
+    Protocol lifecycle events are not delivered for history navigations over
+    CDP, so this cannot rely on ``wait_for_load_state``; polling works on
+    every backend. Raises a timeout ActionError when the deadline passes.
+    """
+    deadline = time.monotonic() + timeout_ms / 1000
+    while True:
+        try:
+            state = await tab.evaluate("() => document.readyState", timeout_ms=2_000)
+        except Exception:  # noqa: BLE001 - context destroyed mid-navigation; retry
+            state = None
+        if state == "complete":
+            return
+        if time.monotonic() >= deadline:
+            raise ActionError("document did not finish loading", code="timeout")
+        await asyncio.sleep(0.05)
 
 
 async def reload(tab: Tab, params: dict[str, Any]) -> dict[str, Any]:

@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Fixture: Stubborn overlays</title>
+    <style>
+      /* A real accessibility skip link: rendered off-screen, non-zero box. */
+      .skip {
+        position: absolute;
+        left: -9999px;
+        top: 0;
+        display: block;
+        width: 200px;
+        height: 20px;
+      }
+    </style>
+  </head>
+  <body>
+    <div role="banner">
+      <a class="skip" href="#main" onclick="window.skipClicks = (window.skipClicks || 0) + 1">
+        Skip to main content
+      </a>
+    </div>
+
+    <main id="main">content</main>
+
+    <!-- Both dismiss controls survive their own click, so a caller that keeps
+         re-finding the same element burns its whole budget on it. -->
+    <div class="cookie-banner" id="cookie">
+      <button aria-label="Close" onclick="window.stayClicks = (window.stayClicks || 0) + 1">×</button>
+    </div>
+
+    <div role="dialog" id="signin">
+      <button aria-label="Close" onclick="window.signinClicks = (window.signinClicks || 0) + 1">×</button>
+    </div>
+  </body>
+</html>

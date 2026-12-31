@@ -1,4 +1,4 @@
-"""One Camoufox page: event collection, evaluation and snapshots."""
+"""One Camoucat page: event collection, evaluation and snapshots."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ from playwright.async_api import (
 
 from .challenge import detect_challenge
 from .events import EventBus
-from .observe import SCROLL_POSITION_JS, SNAPSHOT_JS
+from .observe import CHALLENGE_PROBE_JS, SCROLL_POSITION_JS, SNAPSHOT_JS
 
 log = logging.getLogger(__name__)
 
@@ -40,6 +40,7 @@ class Tab:
         collect_network: bool = True,
         collect_console: bool = True,
         main_world_eval: bool = True,
+        eval_prefix: str = "",
     ) -> None:
         self.id = tab_id
         self.page = page
@@ -48,9 +49,18 @@ class Tab:
         self.dialog_timeout_ms = dialog_timeout_ms
         self.collect_network = collect_network
         self.collect_console = collect_console
+        #: Whether :meth:`evaluate` runs in the page's main world. Actions that
+        #: need page-owned objects (dropFiles) check this.
         self.main_world_eval = main_world_eval
+        #: Literal string prepended to every evaluated script. Only the
+        #: Camoucat backend needs one ("mw:" opts out of its isolated world);
+        #: other backends evaluate in the main world already.
+        self.eval_prefix = eval_prefix
         self.requests: dict[Request, dict[str, Any]] = {}
         self.navigation_id = 0
+        # Status and vendor headers of the page's own document response. This
+        # is the only evidence a wordless bot wall offers.
+        self.document_response: dict[str, Any] | None = None
         self.attached = False
         self.lock = asyncio.Lock()
         self._dialog: Dialog | None = None
@@ -150,9 +160,10 @@ class Tab:
         )
 
     def _on_response(self, response: Response) -> None:
+        request = response.request
+        self._remember_document(request, response)
         if not self.collect_network or _is_extension_url(response.url):
             return
-        request = response.request
         info = self.requests.get(request, {})
         if info and info.get("navigationId") != self.navigation_id:
             self.requests.pop(request, None)
@@ -171,6 +182,22 @@ class Tab:
             },
             key=f"resp:{response.url}:{response.status}",
         )
+
+    def _remember_document(self, request: Request, response: Response) -> None:
+        """Keep the status and vendor headers of the main-frame document."""
+        try:
+            if request.resource_type != "document" or request.frame != self.page.main_frame:
+                return
+            headers = {
+                str(name).lower(): str(value) for name, value in (response.headers or {}).items()
+            }
+        except Exception:  # noqa: BLE001 - diagnostics only, never break a page
+            return
+        self.document_response = {
+            "url": response.url,
+            "status": response.status,
+            "headers": headers,
+        }
 
     def _on_request_done(self, request: Request) -> None:
         self.requests.pop(request, None)
@@ -295,25 +322,31 @@ class Tab:
 
     async def challenge(self) -> dict[str, Any] | None:
         try:
-            info = await self.evaluate_fn(
-                """() => ({
-                  title: document.title,
-                  text: (document.body ? document.body.innerText : '').slice(0, 8000),
-                })""",
-                timeout_ms=5_000,
-            )
+            probe = await self.evaluate_fn(CHALLENGE_PROBE_JS, timeout_ms=1_500)
         except Exception:  # noqa: BLE001 - challenge detection is best effort
             return None
-        return detect_challenge(info.get("title"), info.get("text"))
+        document = self.document_response or {}
+        # Only trust the status when it belongs to the page on screen: a 403
+        # from the previous document must not outlive a successful navigation.
+        current = _same_url(document.get("url"), self.url)
+        return detect_challenge(
+            probe.get("title"),
+            probe.get("text"),
+            frames=probe.get("frames") or (),
+            markers=probe.get("markers") or (),
+            status=document.get("status") if current else None,
+            headers=document.get("headers") if current else None,
+        )
 
     # -- evaluation --------------------------------------------------------
 
     def _js(self, script: str) -> str:
-        # Camoufox runs page.evaluate in an isolated world by default. Prefixing
-        # with "mw:" opts into the page's own world, which is what an agent
-        # expects: page globals are visible and DOM events carry page-owned
-        # objects (e.g. a DataTransfer with files).
-        return f"mw:{script}" if self.main_world_eval else script
+        # The Camoucat backend runs page.evaluate in an isolated world unless
+        # the script carries its "mw:" prefix, which opts into the page's own
+        # world (page globals visible, DOM events carry page-owned objects).
+        # Other backends (CDP) already evaluate in the main world, so the
+        # manager passes an empty prefix for them.
+        return self.eval_prefix + script
 
     async def evaluate(self, expression: str, *, timeout_ms: int = 20_000) -> Any:
         return await asyncio.wait_for(
@@ -412,3 +445,15 @@ def _safe_header(response: Response, name: str) -> str | None:
         return response.headers.get(name)
     except Exception:  # noqa: BLE001
         return None
+
+
+def _same_url(left: str | None, right: str | None) -> bool:
+    """Compare two URLs ignoring the fragment and a trailing slash."""
+    if not left or not right:
+        return False
+
+    def clean(url: str) -> str:
+        without_fragment = str(url).split("#", 1)[0]
+        return without_fragment.rstrip("/")
+
+    return clean(left) == clean(right)

@@ -1,4 +1,4 @@
-"""Owns the Camoufox context and the set of tabs (pages)."""
+"""Owns the browser context (either backend) and the set of tabs (pages)."""
 
 from __future__ import annotations
 
@@ -74,21 +74,38 @@ class Manager:
         payload: dict[str, Any] = {
             "status": "ready",
             "version": self.version,
-            "headless": self.options.browser.headless,
+            "backend": self.options.browser.backend,
         }
+        if self.options.browser.backend == "camoufox":
+            payload["headless"] = self.options.browser.camoufox.headless
         if reason:
             payload["reason"] = reason
         self.events.emit("browser", payload)
         return self.handle
+
+    def _eval_prefix(self) -> str:
+        """Script prefix that puts evaluation in the page's main world.
+
+        Only Camoucat needs one ("mw:" opts out of its isolated world); the
+        CDP backend evaluates in the main world already. ``main_world_eval``
+        is validated to be True for any non-Camoucat backend.
+        """
+        browser = self.options.browser
+        if browser.backend == "camoufox" and browser.camoufox.main_world_eval:
+            return "mw:"
+        return ""
 
     def _browser_version(self) -> str:
         if self.handle is None:
             return "unknown"
         try:
             browser = self.handle.context.browser
-            return browser.version if browser is not None else "camoufox"
+            return browser.version if browser is not None else self._backend_name()
         except Exception:  # noqa: BLE001
-            return "camoufox"
+            return self._backend_name()
+
+    def _backend_name(self) -> str:
+        return "camoucat" if self.options.browser.backend == "camoufox" else "chrome"
 
     async def close(self) -> None:
         for task in list(self._tasks):
@@ -186,7 +203,8 @@ class Manager:
                 self.events,
                 action_timeout_ms=self.options.action_timeout_ms,
                 dialog_timeout_ms=self.options.dialog_timeout_ms,
-                main_world_eval=self.options.browser.main_world_eval,
+                main_world_eval=self.options.browser.camoufox.main_world_eval,
+                eval_prefix=self._eval_prefix(),
             )
             try:
                 await tab.attach()
@@ -303,18 +321,27 @@ class Manager:
         recovered = previous is not None and self.handle is not previous
         tabs = await self.list_tabs()
         dialogs = [{"tabId": tab["id"], **tab["dialog"]} for tab in tabs if tab.get("dialog")]
+        browser_info: dict[str, Any] = {
+            "name": self._backend_name(),
+            "backend": self.options.browser.backend,
+            "version": self.version,
+            "connected": True,
+        }
+        if self.options.browser.backend == "camoufox":
+            browser_info.update(
+                {
+                    "packageVersion": _package_version("camoucat"),
+                    "headless": self.options.browser.camoufox.headless,
+                    "profile": str(self.options.browser.camoufox.profile),
+                    "humanize": self.options.browser.camoufox.humanize,
+                    "fingerprint": self.handle.fingerprint_meta if self.handle else None,
+                }
+            )
+        else:
+            browser_info["cdpUrl"] = self.options.browser.cdp.cdp_url
         body: dict[str, Any] = {
             "ok": True,
-            "browser": {
-                "name": "camoufox",
-                "version": self.version,
-                "packageVersion": _package_version("camoufox"),
-                "headless": self.options.browser.headless,
-                "profile": str(self.options.browser.profile),
-                "humanize": self.options.browser.humanize,
-                "connected": True,
-                "fingerprint": self.handle.fingerprint_meta if self.handle else None,
-            },
+            "browser": browser_info,
             "tabs": tabs,
             "defaultTab": self.mru_id,
             "pendingDialogs": dialogs,

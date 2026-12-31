@@ -16,5 +16,5 @@ htmlcov/
 # Local state
 *.log
 .DS_Store
-.camoufox-agent/
+.agent-browser/
 profiles/

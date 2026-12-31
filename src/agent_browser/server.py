@@ -144,9 +144,14 @@ def create_app(options: ServerOptions | None = None) -> FastAPI:
             await manager.close()
 
     app = FastAPI(
-        title="camoufox-agent-server",
+        title="agent-browser",
         version="0.1.0",
-        description="Headed Camoufox control server for coding agents",
+        description=(
+            "Agent control server for a real browser: launch a persistent headed "
+            "Camoucat profile (default backend) or attach to Chrome over CDP "
+            "(--backend cdp). The window stays visible so a user can solve "
+            "captchas and log in."
+        ),
         lifespan=lifespan,
     )
     app.state.manager = manager
@@ -214,8 +219,9 @@ def create_app(options: ServerOptions | None = None) -> FastAPI:
     @app.get("/")
     async def index() -> dict[str, Any]:
         return {
-            "name": "camoufox-agent-server",
-            "browser": "camoufox",
+            "name": "agent-browser",
+            "browser": "camoucat" if options.browser.backend == "camoufox" else "chrome",
+            "backend": options.browser.backend,
             "routes": [
                 "GET /health",
                 "GET /actions",
@@ -269,10 +275,13 @@ def create_app(options: ServerOptions | None = None) -> FastAPI:
 
     @app.post("/browser/restart")
     async def restart_browser() -> dict[str, Any]:
-        """Relaunch the browser on the same profile, dropping every tab.
+        """Restore a usable browser, dropping every tab.
 
-        This is the recovery path for ``code: "browser_closed"``: the profile
-        persists, so logins survive, but in-page state does not.
+        This is the recovery path for ``code: "browser_closed"``. On the
+        Camoucat backend the browser is relaunched on the same profile, so
+        logins survive but in-page state does not. On the CDP backend the
+        server re-attaches to the Chrome listening on the configured URL —
+        it never starts or stops a browser it does not own.
         """
         try:
             handle = await manager.restart("restart requested over HTTP")
@@ -281,6 +290,7 @@ def create_app(options: ServerOptions | None = None) -> FastAPI:
         return {
             "restarted": True,
             "version": manager.version,
+            "backend": options.browser.backend,
             "fingerprint": handle.fingerprint_meta,
             "tabs": await manager.list_tabs(),
         }
@@ -343,6 +353,9 @@ def create_app(options: ServerOptions | None = None) -> FastAPI:
         payload: dict[str, Any] = {"cursor": out["cursor"], **result}
         if "snapshot" in out:
             payload["snapshot"] = out["snapshot"]
+        if "challenge" in out:
+            payload["challenge"] = out["challenge"]
+            payload["hint"] = out["hint"]
         return artifacts.stow(payload)
 
     @app.post("/tabs/{tab_id}/batch")

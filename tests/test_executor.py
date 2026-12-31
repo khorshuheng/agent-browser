@@ -2,8 +2,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from camoufox_agent_server import executor as executor_module
-from camoufox_agent_server.executor import Executor
+from agent_browser import executor as executor_module
+from agent_browser.executor import Executor
 
 
 class TargetClosedError(Exception):

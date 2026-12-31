@@ -6,7 +6,7 @@ import sys
 
 import pytest
 
-from camoufox_agent_server import browser
+from agent_browser.backends import camoufox as browser
 
 
 def test_profile_lock_recovers_from_a_dead_pid(tmp_path) -> None:

@@ -63,17 +63,23 @@ def web(web_server: str, name: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-async def test_health_reports_camoufox(client: httpx.AsyncClient) -> None:
+async def test_health_reports_the_backend(client: httpx.AsyncClient, backend: str) -> None:
     response = await client.get("/health")
     assert response.status_code == 200
     body = response.json()
     assert body["ok"] is True, body
-    assert body["browser"]["name"] == "camoufox"
+    assert body["browser"]["backend"] == backend
     assert body["browser"]["version"]
-    assert body["browser"]["headless"] in (True, False, "virtual")
-    profile = Path(body["browser"]["profile"])
-    assert await asyncio.to_thread(profile.is_dir)
-    assert await asyncio.to_thread(Path(profile, "fingerprint.json").is_file)
+    if backend == "camoufox":
+        assert body["browser"]["name"] == "camoucat"
+        assert body["browser"]["headless"] in (True, False, "virtual")
+        profile = Path(body["browser"]["profile"])
+        assert await asyncio.to_thread(profile.is_dir)
+        assert await asyncio.to_thread(Path(profile, "fingerprint.json").is_file)
+    else:
+        assert body["browser"]["name"] == "chrome"
+        assert body["browser"]["cdpUrl"].startswith("http://127.0.0.1:")
+        assert "fingerprint" not in body["browser"]
     assert body["tabs"], "a tab should be available on startup"
     assert body["defaultTab"] == body["tabs"][0]["id"]
 
@@ -443,6 +449,52 @@ async def test_close_overlays_can_accept_cookies(
     assert title["result"]["value"] == "Accepted"
 
 
+async def test_close_overlays_clicks_each_stubborn_control_once(
+    client: httpx.AsyncClient, web_server: str
+) -> None:
+    """A control that survives its click must not be clicked again.
+
+    Dedupe is per element, not per label: the fixture's two Close buttons look
+    identical and both stay put, so a label-keyed guard would dismiss one and
+    report the other as absent.
+    """
+    await act(client, action="navigate", url=web(web_server, "overlays-stubborn.html"))
+    out = await act(client, action="closeOverlays")
+    assert out["ok"] is True, out
+    assert out["result"]["count"] == 2, out["result"]
+    counts = await act(
+        client,
+        action="evaluate",
+        expression=(
+            "({cookie: window.stayClicks || 0, signin: window.signinClicks || 0, "
+            "skip: window.skipClicks || 0})"
+        ),
+    )
+    assert counts["result"]["value"] == {"cookie": 1, "signin": 1, "skip": 0}
+
+
+async def test_close_overlays_ignores_offscreen_skip_link(
+    client: httpx.AsyncClient, web_server: str
+) -> None:
+    """An off-screen "Skip to main content" link is navigation, not an overlay.
+
+    It sits inside role=banner, has a non-zero box, and its name contains a
+    dismiss label, so it used to be found, clicked (force, after a click
+    timeout) and re-found until the budget ran out - 11s of no-op on a real
+    site.
+    """
+    await act(client, action="navigate", url=web(web_server, "overlays-stubborn.html"))
+    out = await act(client, action="closeOverlays", labels=["skip"])
+    assert out["ok"] is True, out
+    assert out["result"]["count"] == 0, out["result"]
+    state = await act(
+        client,
+        action="evaluate",
+        expression="({skip: window.skipClicks || 0, hash: location.hash})",
+    )
+    assert state["result"]["value"] == {"skip": 0, "hash": ""}
+
+
 async def test_click_reports_a_blocker(client: httpx.AsyncClient, web_server: str) -> None:
     await act(client, action="navigate", url=web(web_server, "covered.html"))
     out = await act(client, action="click", selector="#target", timeoutMs=1200)
@@ -511,6 +563,46 @@ async def test_challenge_detection(client: httpx.AsyncClient, web_server: str) -
     await act(client, action="navigate", url=web(web_server, "list.html"))
     ordinary = await client.get("/tabs/default/challenge")
     assert ordinary.json()["challenge"] is None
+
+
+async def test_a_challenge_is_flagged_in_the_batch_that_landed_on_it(
+    client: httpx.AsyncClient, web_server: str
+) -> None:
+    landed = await batch(client, [{"action": "navigate", "url": web(web_server, "challenge.html")}])
+    assert landed["results"][0]["ok"] is True, landed
+    assert landed["challenge"]["detected"] is True
+    assert landed["challenge"]["kind"] == "cloudflare"
+    assert "stop sending actions" in landed["hint"]
+
+    # Same flag on the single-action endpoint.
+    acted = await act(client, action="snapshot")
+    assert acted["challenge"]["detected"] is True, acted
+
+    ordinary = await act(client, action="navigate", url=web(web_server, "form.html"))
+    assert "challenge" not in ordinary, ordinary
+    assert "hint" not in ordinary, ordinary
+
+    # A solved challenge clears the flag without a server-side latch.
+    await act(client, action="navigate", url=web(web_server, "list.html"))
+    cleared = await act(client, action="snapshot")
+    assert "challenge" not in cleared, cleared
+
+
+async def test_a_wordless_widget_shell_is_flagged(
+    client: httpx.AsyncClient, web_server: str
+) -> None:
+    """No prose, only the sealed widget: the case a text-only detector missed."""
+    shell = await batch(
+        client, [{"action": "navigate", "url": web(web_server, "challenge-widget.html")}]
+    )
+    assert shell["challenge"]["detected"] is True, shell
+    assert shell["challenge"]["kind"] == "cloudflare"
+    assert any("frame" in item for item in shell["challenge"]["evidence"]), shell
+    assert "stop sending actions" in shell["hint"]
+
+    # Only a cross-origin widget is readable; the snapshot still shows it.
+    frame = find(shell["snapshot"], role="iframe")
+    assert frame and "cloudflare" in (frame.get("name") or "").lower(), shell["snapshot"]
 
 
 async def test_shadow_dom_snapshot_and_click(client: httpx.AsyncClient, web_server: str) -> None:
@@ -587,10 +679,17 @@ async def test_health_revives_a_closed_window(
     assert moved["ok"] is True, moved
 
 
-async def test_restart_route_rebuilds_the_browser(client: httpx.AsyncClient) -> None:
+async def test_restart_route_rebuilds_the_browser(client: httpx.AsyncClient, backend: str) -> None:
     response = await client.post("/browser/restart")
     assert response.status_code == 200, response.text
     body = response.json()
     assert body["restarted"] is True
-    assert body["tabs"][0]["url"] == "about:blank"
+    assert body["backend"] == backend
+    if backend == "camoufox":
+        # Relaunching drops every tab: a fresh about:blank.
+        assert body["tabs"][0]["url"] == "about:blank"
+    else:
+        # Re-attaching cannot drop tabs in a browser the server does not own;
+        # the existing tabs are adopted instead.
+        assert body["tabs"], "existing tabs are adopted, not dropped"
     assert (await client.get("/health")).json()["ok"] is True

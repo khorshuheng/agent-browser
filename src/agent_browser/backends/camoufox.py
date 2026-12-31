@@ -1,4 +1,4 @@
-"""Camoufox lifecycle: profile, stable fingerprint, persistent headed context."""
+"""Camoucat backend: profile, stable fingerprint, persistent headed context."""
 
 from __future__ import annotations
 
@@ -8,63 +8,21 @@ import os
 import platform
 import tempfile
 import time
-from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from camoufox import AsyncCamoufox
-from camoufox.fingerprints import generate_fingerprint
+from camoucat import AsyncCamoucat
+from camoucat.fingerprints import generate_fingerprint
 
-from .config import ServerOptions, host_os
+from ..browser import BrowserHandle, BrowserLaunchError
+from ..config import ServerOptions, host_os
 
 log = logging.getLogger(__name__)
 
 FINGERPRINT_FILE = "fingerprint.json"
 LOCK_FILE = "server.pid"
 FINGERPRINT_VERSION = 1
-
-
-class BrowserLaunchError(RuntimeError):
-    pass
-
-
-@dataclass
-class BrowserHandle:
-    camoufox: AsyncCamoufox
-    context: Any
-    fingerprint_meta: dict[str, Any]
-    lock_file: Path | None = None
-    #: The browser behind this handle is gone (died, or was closed by us).
-    closed: bool = False
-    #: ``close()`` already ran. Separate from ``closed`` because a browser can
-    #: die on its own (window closed, crash) and still need a teardown pass to
-    #: release the profile lock.
-    torn_down: bool = False
-
-    async def close(self) -> None:
-        if self.torn_down:
-            return
-        self.torn_down = True
-        self.closed = True
-        try:
-            await self.camoufox.__aexit__(None, None, None)
-        except Exception:  # noqa: BLE001 - the browser may already have exited
-            log.debug("browser teardown raised", exc_info=True)
-        finally:
-            if self.lock_file is not None:
-                release_profile_lock(self.lock_file)
-
-
-def resolve_profile(profile: str | Path | None) -> Path:
-    if profile:
-        return Path(profile).expanduser().resolve()
-    env = os.environ.get("CAMOUFOX_PROFILE")
-    if env:
-        return Path(env).expanduser().resolve()
-    from .config import DEFAULT_PROFILE
-
-    return DEFAULT_PROFILE
 
 
 def _fingerprint_path(profile: Path) -> Path:
@@ -88,17 +46,14 @@ def is_process_alive(pid: int) -> bool:
 
 
 def _looks_like_our_server(pid: int) -> bool:
-    """Avoid treating a recycled PID as another pi-camoufox instance."""
+    """Avoid treating a recycled PID as another agent-browser instance."""
     if platform.system() == "Linux":
         try:
             raw = Path(f"/proc/{pid}/cmdline").read_bytes()
         except OSError:
             return False
         command = raw.replace(b"\0", b" ").decode("utf-8", "replace")
-        return any(
-            token in command
-            for token in ("pi-camoufox", "camoufox_agent_server", "camoufox-agent-server")
-        )
+        return any(token in command for token in ("agent-browser", "agent_browser"))
     if platform.system() == "Darwin":
         import subprocess
 
@@ -112,15 +67,12 @@ def _looks_like_our_server(pid: int) -> bool:
             )
         except (OSError, subprocess.SubprocessError):
             return False
-        return any(
-            token in result.stdout
-            for token in ("pi-camoufox", "camoufox_agent_server", "camoufox-agent-server")
-        )
+        return any(token in result.stdout for token in ("agent-browser", "agent_browser"))
     return True
 
 
 def locked_by(profile: Path) -> int | None:
-    """Return the live pi-camoufox pid holding this profile, if any."""
+    """Return the live agent-browser pid holding this profile, if any."""
     lock = lock_file_for(profile)
     if not lock.exists():
         return None
@@ -144,7 +96,7 @@ def acquire_profile_lock(profile: Path) -> Path:
     holder = locked_by(profile)
     if holder is not None:
         raise BrowserLaunchError(
-            f"profile {profile} is already in use by pi-camoufox (pid {holder}).\n"
+            f"profile {profile} is already in use by agent-browser (pid {holder}).\n"
             "  * stop that server first, or\n"
             "  * use a different profile with --profile."
         )
@@ -203,9 +155,9 @@ def load_or_create_fingerprint(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Return a stable fpgen fingerprint for this profile.
 
-    Camoufox draws a fresh identity on every launch unless one is supplied, so
+    Camoucat draws a fresh identity on every launch unless one is supplied, so
     a persistent profile would otherwise keep its cookies but change its
-    fingerprint. We draw once and store the exact dict Camoufox generated, then
+    fingerprint. We draw once and store the exact dict Camoucat generated, then
     reuse it on later launches.
     """
     profile.mkdir(parents=True, exist_ok=True)
@@ -267,16 +219,16 @@ def display_available() -> bool:
 
 
 async def launch(options: ServerOptions) -> BrowserHandle:
-    """Launch the persistent Camoufox context.
+    """Launch the persistent Camoucat context.
 
     Headed is the default on purpose: the user needs a real window to solve
     captchas and log in. Failure messages therefore point at the two ways to
     run without a display instead of failing with Playwright's bare error.
     """
-    browser = options.browser
-    browser.profile.mkdir(parents=True, exist_ok=True)
+    camoufox = options.browser.camoufox
+    camoufox.profile.mkdir(parents=True, exist_ok=True)
 
-    if browser.headless is False and not display_available():
+    if camoufox.headless is False and not display_available():
         raise BrowserLaunchError(
             "No display detected (DISPLAY/WAYLAND_DISPLAY are unset).\n"
             "  * run on a desktop session, or\n"
@@ -284,20 +236,20 @@ async def launch(options: ServerOptions) -> BrowserHandle:
             "  * pass --virtual-display for a headed browser on a private Xvfb display."
         )
 
-    lock = acquire_profile_lock(browser.profile)
+    lock = acquire_profile_lock(camoufox.profile)
     try:
         fingerprint, meta = load_or_create_fingerprint(
-            browser.profile, browser.target_os(), rotate=browser.rotate_fingerprint
+            camoufox.profile, camoufox.target_os(), rotate=camoufox.rotate_fingerprint
         )
-        kwargs = options.camoufox_kwargs(fingerprint)
+        kwargs = camoufox.camoucat_kwargs(fingerprint)
         log.info(
-            "launching Camoufox (profile=%s, headless=%s, os=%s, fingerprint=%s)",
-            browser.profile,
-            browser.headless,
+            "launching Camoucat (profile=%s, headless=%s, os=%s, fingerprint=%s)",
+            camoufox.profile,
+            camoufox.headless,
             meta.get("os") or host_os(),
             "reused" if meta["reused"] else "new",
         )
-        manager = AsyncCamoufox(**kwargs)
+        manager = AsyncCamoucat(**kwargs)
         try:
             context = await manager.__aenter__()
         except Exception as error:  # noqa: BLE001 - add actionable context to any launch failure
@@ -309,10 +261,16 @@ async def launch(options: ServerOptions) -> BrowserHandle:
                 or "not installed" in lowered
                 or "no such file" in lowered
             ):
-                hint = "\nRun `uv run camoufox fetch` (or `make browser`) to install the browser."
-            raise BrowserLaunchError(f"Camoufox failed to launch: {message}{hint}") from error
+                hint = "\nRun `uv run camoucat fetch` (or `make browser`) to install the browser."
+            raise BrowserLaunchError(f"Camoucat failed to launch: {message}{hint}") from error
     except Exception:
         release_profile_lock(lock)
         raise
 
-    return BrowserHandle(camoufox=manager, context=context, fingerprint_meta=meta, lock_file=lock)
+    async def teardown() -> None:
+        try:
+            await manager.__aexit__(None, None, None)
+        finally:
+            release_profile_lock(lock)
+
+    return BrowserHandle(context=context, fingerprint_meta=meta, teardown=teardown)

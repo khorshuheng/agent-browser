@@ -161,7 +161,36 @@ class Executor:
         snapshot = await self._maybe_snapshot(tab, observe, results)
         if snapshot is not None:
             out["snapshot"] = snapshot
+        challenge = await self._challenge(tab)
+        if challenge is not None:
+            out["challenge"] = challenge
+            out["hint"] = (
+                "a bot challenge is on screen; stop sending actions and ask the user "
+                "to solve it. Do not reload, re-navigate or retry. Resume only when "
+                "the user says it is solved, then take a snapshot to confirm."
+            )
         return out
+
+    async def _challenge(self, tab: Tab) -> dict[str, Any] | None:
+        """Flag a bot challenge in every result, so the agent stops on its own.
+
+        The probe is one in-page pass (title, 8 KB of text, frame titles/srcs,
+        DOM markers) and the document status is already recorded from the
+        response event, so this costs no extra round trip. Best effort:
+        detection must never turn a working batch into a failed one.
+        """
+        detect = getattr(tab, "challenge", None)
+        if detect is None or getattr(tab, "closed", False):
+            return None
+        # A JS dialog freezes the page: an in-page probe would block until the
+        # dialog is dismissed (or the timeout), and the dialog is its own
+        # hand-off anyway. Never pay that cost.
+        if getattr(tab, "pending_dialog", None) is not None:
+            return None
+        try:
+            return await detect()
+        except Exception:  # noqa: BLE001 - detection is advisory
+            return None
 
     async def _settle(self, tab: Tab, budget_ms: int) -> None:
         """Wait until in-flight requests drain, up to the budget.

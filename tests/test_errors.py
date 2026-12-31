@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from camoufox_agent_server.errors import BrowserUnavailable, is_closed_error
+from agent_browser.errors import BrowserUnavailable, is_closed_error
 
 
 class TargetClosedError(Exception):

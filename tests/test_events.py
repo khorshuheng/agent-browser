@@ -2,9 +2,9 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
-from camoufox_agent_server.events import HIGHLIGHT_CHARS, MAX_HIGHLIGHTS, summarize
-from camoufox_agent_server.executor import _for_tab
-from camoufox_agent_server.session import _is_extension_url
+from agent_browser.events import HIGHLIGHT_CHARS, MAX_HIGHLIGHTS, summarize
+from agent_browser.executor import _for_tab
+from agent_browser.session import _is_extension_url
 
 
 def test_for_tab_drops_other_tabs_and_old_navigation_epochs() -> None:

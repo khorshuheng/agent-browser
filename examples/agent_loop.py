@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A tiny agent loop against pi-camoufox.
+"""A tiny agent loop against agent-browser.
 
     uv run python examples/agent_loop.py [http://127.0.0.1:8787]
 

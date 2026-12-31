@@ -1,4 +1,4 @@
-# pi-camoufox — developer workflow
+# agent-browser — developer workflow
 #
 # `make` or `make help` lists every target. All Python work goes through uv.
 
@@ -8,7 +8,7 @@ SHELL := /bin/bash
 UV        ?= uv
 HTTP_PORT ?= 8787
 HOST      ?= 127.0.0.1
-PROFILE   ?= $(HOME)/.camoufox-agent/profile
+PROFILE   ?= $(HOME)/.agent-browser/profile
 SETTLE_MS ?= 250
 PY        := $(UV) run
 
@@ -16,7 +16,7 @@ PY        := $(UV) run
 
 .PHONY: help
 help: ## Show this help
-	@awk 'BEGIN {FS = ":.*?## "; printf "\n\033[1mpi-camoufox\033[0m\n\n"} \
+	@awk 'BEGIN {FS = ":.*?## "; printf "\n\033[1magent-browser\033[0m\n\n"} \
 		/^[a-zA-Z_-]+:.*?## / {printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2} \
 		/^##@/ {printf "\n\033[1m%s\033[0m\n", substr($$0, 5)}' $(MAKEFILE_LIST)
 	@echo ""
@@ -31,15 +31,15 @@ install: ## Install dependencies into .venv (uv sync)
 deps: install ## Alias for install
 
 .PHONY: browser
-browser: ## Download the Camoufox browser build (uv run camoufox fetch)
-	@$(PY) camoufox fetch
+browser: ## Download the Camoucat browser build (uv run camoucat fetch)
+	@$(PY) camoucat fetch
 
 .PHONY: doctor
-doctor: ## Show uv, Python, Camoufox and active browser state
+doctor: ## Show uv, Python, Camoucat and active browser state
 	@echo "uv:       $$($(UV) --version)"
 	@echo "python:   $$($(PY) python --version 2>&1)"
 	@echo "ruff:     $$($(PY) ruff --version)"
-	@$(PY) camoufox version
+	@$(PY) camoucat version
 
 ##@ Quality
 
@@ -85,17 +85,17 @@ test-verbose: ## Run tests with verbose output
 
 .PHONY: start
 start: ## Start the server with a headed browser (default)
-	@$(PY) pi-camoufox --http-port $(HTTP_PORT) --host $(HOST) \
+	@$(PY) agent-browser --http-port $(HTTP_PORT) --host $(HOST) \
 		--profile "$(PROFILE)" --settle-ms $(SETTLE_MS)
 
 .PHONY: start-headless
 start-headless: ## Start the server without a window
-	@$(PY) pi-camoufox --http-port $(HTTP_PORT) --host $(HOST) \
+	@$(PY) agent-browser --http-port $(HTTP_PORT) --host $(HOST) \
 		--profile "$(PROFILE)" --headless --settle-ms $(SETTLE_MS)
 
 .PHONY: start-virtual
 start-virtual: ## Start a headed browser on a private Xvfb display (Linux)
-	@$(PY) pi-camoufox --http-port $(HTTP_PORT) --host $(HOST) \
+	@$(PY) agent-browser --http-port $(HTTP_PORT) --host $(HOST) \
 		--profile "$(PROFILE)" --virtual-display --settle-ms $(SETTLE_MS)
 
 .PHONY: warm

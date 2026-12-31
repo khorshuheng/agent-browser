@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Warm a persistent Camoufox profile with ordinary browsing.
+"""Warm a persistent Camoucat profile with ordinary browsing.
 
     make warm                       # against http://127.0.0.1:8787
     uv run python scripts/warm_profile.py http://127.0.0.1:8787

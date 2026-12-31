@@ -182,6 +182,42 @@ SNAPSHOT_JS = r"""
 }
 """
 
+# Challenge probe: the signals a bot wall leaks without being defeated.
+#
+# A captcha is built to stop solving, not noticing. The widget itself is a
+# cross-origin frame and sealed off, but the shell's words, the frame's title
+# and src, and the vendor's own DOM markers are all readable. Collect them in
+# one pass so the detector never needs a second round trip.
+CHALLENGE_PROBE_JS = r"""
+() => {
+  const attr = (el, name) => (el.getAttribute(name) || '').trim();
+  const text = document.body ? document.body.innerText.slice(0, 8000) : '';
+
+  const frames = Array.from(document.querySelectorAll('iframe')).slice(0, 20).map((el) => ({
+    title: (attr(el, 'title') || attr(el, 'aria-label') || attr(el, 'name')).slice(0, 160),
+    src: attr(el, 'src').slice(0, 300),
+  }));
+
+  // Only widget containers: a bare `script[src*=captcha]` also appears on
+  // ordinary pages that merely embed a captcha on one form.
+  const MARKERS = [
+    '[class*="cf-turnstile"]', '[id^="cf-chl"]', '#challenge-stage',
+    '.g-recaptcha', '.h-captcha', '[data-sitekey]', '#px-captcha',
+    '[class*="dd-challenge"]', '[id*="challenge-running"]',
+  ];
+  const markers = [];
+  for (const selector of MARKERS) {
+    try {
+      if (document.querySelector(selector)) markers.push(selector);
+    } catch (error) {
+      /* selector unsupported: ignore */
+    }
+  }
+
+  return { title: document.title, text, frames, markers };
+}
+"""
+
 # Scroll position, used by the `scroll` action result.
 SCROLL_POSITION_JS = r"""
 () => ({

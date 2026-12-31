@@ -27,7 +27,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libgtk-3-0 libdbus-glib-1-2 libasound2t64 libxtst6
       - run: uv sync --frozen
-      - name: Install Camoufox
-        run: uv run camoufox fetch
+      - name: Install Camoucat
+        run: uv run camoucat fetch
       - name: Test
         run: uv run pytest -q

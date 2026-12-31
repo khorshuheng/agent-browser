@@ -1,7 +1,9 @@
-# camoufox-agent-server
+# agent-browser
 
-A local HTTP + SSE server that lets a coding agent drive **Camoufox**, the
-stealth Firefox fork, over a small agent-shaped API.
+A local HTTP + SSE server that lets a coding agent drive a real browser over a
+small agent-shaped API. Two backends: **Camoucat** (formerly Camoufox), the
+stealth Firefox fork, launched as a persistent headed profile (default), or
+**Chrome** attached over the DevTools protocol (CDP).
 
 It is built for a **headed** workflow on purpose: the browser window stays
 visible, so the user can step in for a captcha, a login, a 2FA prompt, or any
@@ -20,37 +22,44 @@ What you get:
   reconnecting client never misses or duplicates an event.
 - **Stale-ref recovery** — a failed ref comes back with a fresh snapshot in the
   same response.
-- **Camoufox stealth** — native C++ fingerprint patches, fpgen identity,
-  human cursor movement, and a persistent profile whose identity is stable.
+- **Two backends** — launch a persistent Camoucat profile (default), or attach
+  to a Chrome you already run via `--backend cdp`.
+- **Camoucat stealth** (camoufox backend) — native C++ fingerprint patches,
+  fpgen identity, human cursor movement, and a persistent profile whose
+  identity is stable.
 
-The stack is deliberately different from the CDP-based
-[`browser-agent-server`](../browser-agent-server): Camoufox is Firefox and
-speaks **Juggler**, so this server uses the official Python `camoufox` package
-and `playwright` async directly. There is no CDP and no Node launcher.
+The default backend is deliberately different from the CDP-based
+[`browser-agent-server`](../browser-agent-server): Camoucat is Firefox and
+speaks **Juggler**, so this server uses the official Python `camoucat` package
+and `playwright` async directly, with no Node launcher. The optional `cdp`
+backend attaches to Chrome over the DevTools protocol instead — same HTTP API,
+different browser ownership model (see [Backends](#backends)).
 
 ## Requirements
 
 - Linux or macOS (Windows works for the browser, but the server is tested on
   Linux).
-- Python 3.10+ and [uv](https://docs.astral.sh/uv/).
-- The Camoufox browser build (one-time download, ~1.3 GB).
+- Python 3.11+ and [uv](https://docs.astral.sh/uv/).
+- The Camoucat browser build (one-time download, ~1.3 GB) for the default
+  backend, or a Chrome/Chromium started with `--remote-debugging-port` for the
+  `cdp` backend (no download needed).
 
 ## Install
 
 ```bash
 uv sync
-uv run camoufox fetch      # or: make browser
+uv run camoucat fetch      # or: make browser
 ```
 
-If you already installed the `camoufox` CLI with `uv tool install camoufox`,
-its browser cache under `~/.cache/camoufox` is shared. You only need one copy
-of the browser, and the project and tool use the same Camoufox/Playwright
+If you already installed the `camoucat` CLI with `uv tool install camoucat`,
+its browser cache under `~/.cache/camoucat` is shared. You only need one copy
+of the browser, and the project and tool use the same Camoucat/Playwright
 versions.
 
 ## Quick start
 
 ```bash
-uv run pi-camoufox          # headed, http://127.0.0.1:8787
+uv run agent-browser          # headed, http://127.0.0.1:8787
 ```
 
 Or use the Makefile:
@@ -61,14 +70,26 @@ make browser
 make start
 ```
 
-`make start` launches a **visible** Camoufox window against a dedicated profile
-at `~/.camoufox-agent/profile` (created on first run) and serves the API on
+`make start` launches a **visible** Camoucat window against a dedicated profile
+at `~/.agent-browser/profile` (created on first run) and serves the API on
 `http://127.0.0.1:8787`.
 
 ```bash
 make start-headless         # no window
 make start-virtual          # Linux: headed browser on a private Xvfb display
 ```
+
+Attach to a Chrome you already run (CDP backend):
+
+```bash
+# Chrome 136+ ignores --remote-debugging-port on the default profile,
+# so give it a dedicated data dir:
+google-chrome --remote-debugging-port=9222 --user-data-dir="$HOME/.chrome-agent" &
+uv run agent-browser --backend cdp --cdp-url http://127.0.0.1:9222
+```
+
+See [Backends](#backends) for what changes when the server does not own the
+browser.
 
 ### Use it from an agent
 
@@ -113,31 +134,51 @@ Headed is the default. Without `DISPLAY`/`WAYLAND_DISPLAY` the CLI refuses to
 start and tells you to use one of:
 
 ```bash
-uv run pi-camoufox --headless
-uv run pi-camoufox --virtual-display    # Xvfb; requires Xvfb + setpriv
+uv run agent-browser --headless
+uv run agent-browser --virtual-display    # Xvfb; requires Xvfb + setpriv
 ```
 
 `--virtual-display` is a **headed** browser on a private display, which is
 still useful for rendering-sensitive sites but leaves no window on your
 desktop. The user cannot intervene there.
 
+## Backends
+
+`--backend` selects who provides the browser:
+
+| | `camoufox` (default) | `cdp` |
+| --- | --- | --- |
+| Browser | Camoucat (Firefox fork), launched by the server | Chrome/Chromium you started, attached over CDP |
+| Ownership | the server owns the process | the server does not own the browser |
+| Profile | `--profile`, locked with `server.pid`, stable fingerprint | Chrome's own profile; no lock, no fingerprint |
+| Stop / restart | teardown closes the browser; `/browser/restart` relaunches it | teardown only disconnects; `/browser/restart` re-attaches and adopts the existing tabs |
+| Launch options | all Camoucat flags apply | Camoucat-only flags are rejected with an error, not silently ignored |
+| Stealth | fingerprint spoofing, humanized cursor | stock Chrome; treat as detectable (see [Stealth notes](#stealth-notes)) |
+
+With `cdp`, the API acts on *your* Chrome: `DELETE /tabs/:id`, dialog
+auto-dismiss and `closeOverlays` affect the tabs you see. `/health` reports
+which backend is live (`browser.backend`, `browser.name`).
+
 ## The captcha / login workflow
 
-This is the reason the server is headed:
+This is the reason the server is headed. A captcha is built to defeat *solving*,
+not *noticing*, so the server tells the agent on the same response that landed
+on the wall: every `act`/`batch` result carries `challenge` when one is showing.
 
-1. The agent notices a challenge in a snapshot (captcha, login wall, 2FA,
-   "verify you are human", cookie consent that blocks the page).
+1. The batch response comes back with `challenge` (captcha, login wall, 2FA,
+   "verify you are human", cookie consent that blocks the page) plus a `hint`.
 2. The agent **stops issuing actions** and calls:
    ```bash
    curl -s -X POST localhost:8787/tabs/default/focus
    ```
-3. The agent asks the user to solve it in the visible Camoufox window.
+3. The agent asks the user to solve it in the visible browser window.
 4. The user solves it — clicks, types, opens a password manager, whatever.
-5. The agent polls `GET /tabs/default/snapshot` (or `/health`) until the
-   challenge is gone, then resumes the loop.
+5. The user says it is solved. The agent takes one snapshot to confirm, then
+   resumes the loop.
 
-Do not reload, navigate, or close the tab while the user is working. The
-profile is persistent, so a login survives restarts.
+Do not reload, navigate, or close the tab while the user is working, and do not
+poll in a loop: the user reports when the challenge is gone. The profile is
+persistent, so a login survives restarts.
 
 JavaScript dialogs are handled separately: they block the page until accepted
 or dismissed. The server holds the dialog open and exposes it:
@@ -158,15 +199,15 @@ dialogs are auto-dismissed after `--dialog-timeout` (default 30 s, `0` = never).
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `GET` | `/` | Route index |
-| `GET` | `/health` | Browser version, connection state, profile, tabs, pending dialogs, cursor (`?challenges=1` also checks each tab); relaunches a dead browser and reports `recovered` |
+| `GET` | `/health` | Backend, browser version, connection state, profile (camoufox), tabs, pending dialogs, cursor (`?challenges=1` also checks each tab); relaunches or re-attaches a dead browser and reports `recovered` |
 | `GET` | `/actions` | Action vocabulary |
-| `POST` | `/browser/restart` | Relaunch the browser on the same profile (recovery from `browser_closed`) |
+| `POST` | `/browser/restart` | Recovery from `browser_closed`: relaunch on the same profile (`camoufox`) or re-attach (`cdp`) |
 | `GET` | `/tabs` | List tabs (most-recently-used marked `active`) |
 | `POST` | `/tabs` | Open a tab `{"url": "..."}` |
 | `DELETE` | `/tabs/:id` | Close a tab |
 | `POST` | `/tabs/:id/focus` | Raise the headed window |
 | `GET` | `/tabs/:id/snapshot` | Compact snapshot (`?maxNodes=&scope=&includeText=`) |
-| `GET` | `/tabs/:id/challenge` | Heuristic challenge/captcha detection |
+| `GET` | `/tabs/:id/challenge` | Heuristic challenge/captcha detection (also flagged in every `act`/`batch` result) |
 | `POST` | `/tabs/:id/act` | Run one action |
 | `POST` | `/tabs/:id/batch` | **Run N actions → N deltas** (hot path) |
 | `GET` | `/tabs/:id/dialog` | Pending JavaScript dialog, if any |
@@ -236,7 +277,7 @@ with `code: "browser_closed"`, `retryable: true`, and a hint pointing at
 | `press` | Press a key (`Enter`, `Tab`, `Control+a`, ...) |
 | `select` | Choose an option by `value`, `label`, or `index` |
 | `hover` | Move the pointer over an element |
-| `scroll` | Scroll to a ref/selector, or by `dx`/`dy`; returns the new position |
+| `scroll` | Scroll to a ref/selector, or by `dx`/`dy`; returns the new position. `mode`: `auto` (wheel, JS `scrollBy` fallback if the wheel stalls), `js` (skip wheel), `wheel` (wheel only, surface timeout). `wheelTimeoutMs` bounds the wheel call (default 3000). Fallback results carry `"fallback": "js"`. |
 | `check` | Set a checkbox/radio (`checked: true/false`) and verify it |
 | `setFiles` | Set files on an `<input type="file">` |
 | `dropFiles` | Drop files on a dropzone via dragenter/dragover/drop |
@@ -254,7 +295,9 @@ with `code: "browser_closed"`, `retryable: true`, and a hint pointing at
 | `acceptDialog` | Accept/dismiss the pending JS dialog |
 
 Actions accept either a `ref` from a snapshot or a CSS `selector`. Playwright
-dispatches input through Juggler, so Camoufox sees native input handling.
+dispatches input through the browser's native input pipeline (Juggler on
+Camoucat, the CDP `Input` domain on Chrome), so pages see trusted events, not
+synthetic DOM calls.
 Add `"frame": "#iframe-selector"` (or a list for nested frames) to target a
 control inside an iframe. `clickAt` is the coordinate fallback for canvas and
 cross-origin widgets. `dropFiles` is main-document only; use `setFiles` for a
@@ -300,15 +343,27 @@ failures from the previous document and messages from browser extensions
 
 ### Challenge detection
 
+The detector is heuristic, and deliberately biased toward recall: a missed
+challenge makes the agent click a widget it can never satisfy, while a false
+positive costs one line of "no, carry on". It runs on every `act`/`batch` and
+uses the signals a bot wall leaks without being defeated:
+
+- the shell's words and `<title>` ("Just a moment…", "Verify you are human")
+- challenge frames: their `title`/`aria-label` and `src` host
+  (`challenges.cloudflare.com`, `hcaptcha.com`, `captcha-delivery.com`, …) —
+  the frame *body* stays sealed, the attributes do not
+- vendor markers left in the DOM (`cf-turnstile`, `g-recaptcha`, `#challenge-stage`)
+- the document response: `401/403/429/503` with a near-empty body, plus
+  `cf-mitigated: challenge` and vendor `server`/WAF headers
+
 ```bash
 curl -s localhost:8787/tabs/default/challenge
 # {"id":"t1","url":"...","challenge":{"detected":true,"kind":"cloudflare",...}}
 curl -s 'localhost:8787/health?challenges=1'
 ```
 
-The detector is heuristic (title/body phrases for Cloudflare, captcha and access
-screens). When it fires, stop acting, call `/focus`, ask the user to solve it,
-and poll the snapshot/health afterwards.
+When it fires, stop acting, call `/focus`, ask the user to solve it, and resume
+once they say it is done — do not poll, reload or re-navigate.
 
 ```bash
 curl -N 'localhost:8787/tabs/default/events?cursor=0'
@@ -327,15 +382,18 @@ that tab's events plus the next cursor and a `more` flag.
 
 ## Profile and identity
 
-- Default profile: `~/.camoufox-agent/profile` (`--profile`, `CAMOUFOX_PROFILE`).
+Applies to the `camoufox` backend; with `cdp` the browser is Chrome and the
+profile is Chrome's own.
+
+- Default profile: `~/.agent-browser/profile` (`--profile`, `AGENT_BROWSER_PROFILE`).
 - It is a real persistent Firefox profile: cookies, logins, local storage,
   history and `about:config` state survive restarts.
 - A fingerprint is drawn once and stored in `fingerprint.json` beside the
-  profile. Camoufox would otherwise draw a new identity on every launch, which
+  profile. Camoucat would otherwise draw a new identity on every launch, which
   makes a persistent profile incoherent. Override the target OS with `--os`
   (default: the host OS); changing it draws a new identity. `--rotate-fingerprint`
   forces a new one.
-- The fingerprint is a normal fpgen fingerprint generated by Camoufox itself.
+- The fingerprint is a normal fpgen fingerprint generated by Camoucat itself.
 
 ### Keeping the profile consistent
 
@@ -367,7 +425,7 @@ look like a different machine.
 
 ## Stealth notes
 
-Camoufox spoofs values in C++, so `navigator`, headers, fonts, WebGL, audio and
+Camoucat spoofs values in C++, so `navigator`, headers, fonts, WebGL, audio and
 canvas agree without page-world JavaScript overrides. Defaults here:
 
 - headed (`--headless` disables),
@@ -375,29 +433,38 @@ canvas agree without page-world JavaScript overrides. Defaults here:
   mouse-driven clicks, which matters in long agent loops),
 - host-OS identity (not a random OS mixture),
 - a persistent profile and stable fingerprint,
-- uBlock Origin, enabled by Camoufox by default.
+- uBlock Origin, enabled by Camoucat by default.
 
-**Main-world evaluation is enabled by default.** Camoufox's isolated world is a
+**Main-world evaluation is enabled by default.** Camoucat's isolated world is a
 stealth feature, but it hides page globals from `evaluate` and makes page-owned
 objects (notably a `DataTransfer` with files) invisible to the page's own event
 listeners. Agents need both. If maximum isolation matters more, pass
 `--isolated-eval`; `evaluate` then cannot see page globals and `dropFiles` is
 unavailable.
 
-No browser is undetectable. Camoufox presents Firefox; sites that require
+No browser is undetectable. Camoucat presents Firefox; sites that require
 Chromium features will behave differently, and anti-bot vendors still look for
 inconsistencies.
+
+The `cdp` backend is stock Chrome driven over the DevTools protocol: no
+fingerprint spoofing, no humanized cursor, and automation tells (CDP runtime
+enablement, `navigator.webdriver`) are visible to anti-bot vendors. Use it for
+convenience and Chromium compatibility, not for stealth.
 
 ## CLI
 
 ```
-pi-camoufox [options]
+agent-browser [options]
 
+  --config <path>       TOML config file (default: ./agent-browser.toml or
+                        ~/.config/agent-browser/config.toml when present)
+  --backend <name>      camoufox (default) or cdp
+  --cdp-url <url>       CDP endpoint for --backend cdp (default http://127.0.0.1:9222)
   --http-port <n>       HTTP port (default 8787)
   --host <addr>         Bind address (default 127.0.0.1)
   --headless            No window
   --virtual-display     Linux: headed on a private Xvfb display
-  --profile <dir>       Profile directory (default ~/.camoufox-agent/profile)
+  --profile <dir>       Profile directory (default ~/.agent-browser/profile)
   --os <name>           host|linux|macos|windows|random (default host)
   --locale <tags>       Comma-separated locale(s), e.g. en-US,fr-FR
   --geoip               Derive timezone/locale from the proxy exit IP
@@ -408,18 +475,52 @@ pi-camoufox [options]
   --enable-cache
   --fast                Latency preset for bulk reading: cache + light humanize + short settle
   --replace             Stop a server that still holds this profile, then start
-  --isolated-eval       Run page JS in Camoufox's isolated world
-  --executable <path>   Custom Camoufox binary
+  --isolated-eval       Run page JS in Camoucat's isolated world
+  --executable <path>   Custom Camoucat binary
   --rotate-fingerprint  Draw and store a new identity
   --arg <flag>          Extra browser argument (repeatable)
   --settle-ms <n>       Default settle budget after mutating actions (250)
   --dialog-timeout <ms> Auto-dismiss JS dialogs after this (30000; 0 = never)
   --debug               Include stack traces in error responses
+  --print-config        Print the resolved configuration as TOML and exit
   --version
 ```
 
-Environment: `HTTP_PORT`, `HOST`, `CAMOUFOX_PROFILE`, `CAMOUFOX_OS`,
-`CAMOUFOX_HEADLESS=1`.
+Environment: `AGENT_BROWSER_BACKEND`, `AGENT_BROWSER_HOST`, `AGENT_BROWSER_PORT`,
+`AGENT_BROWSER_SETTLE_MS`, `AGENT_BROWSER_PROFILE`, `AGENT_BROWSER_OS`,
+`AGENT_BROWSER_HEADLESS` (`1`/`true`/`virtual`), `AGENT_BROWSER_CDP_URL`.
+
+## Configuration
+
+Options are layered, lowest precedence first: **defaults < TOML file <
+environment < command-line flags**. `--print-config` shows the resolved result.
+
+The TOML file (passed with `--config`, or found implicitly at
+`./agent-browser.toml` / `~/.config/agent-browser/config.toml`) mirrors the
+code structure — common server options, then one section per backend:
+
+```toml
+backend = "camoufox"        # or "cdp"
+
+[server]                    # common: host, port, timeouts, debug
+http_port = 8787
+settle_ms = 250
+
+[camoufox]                  # only honored when backend = "camoufox"
+profile = "~/.agent-browser/profile"
+headless = false            # or "virtual"
+os = "host"                 # or linux|macos|windows|random
+humanize = true
+
+[cdp]                       # only honored when backend = "cdp"
+cdp_url = "http://127.0.0.1:9222"
+```
+
+Only the section of the selected backend is honored; the other is declarative,
+so one file can describe both backends. Unknown keys are rejected so typos
+never pass silently. Flags and env vars for the *non-selected* backend are
+rejected with an error (passing `--headless` with `--backend cdp` is almost
+always a mistake); `[camoufox]`/`[cdp]` sections in the file are not.
 
 ## Make targets
 
@@ -428,8 +529,8 @@ Environment: `HTTP_PORT`, `HOST`, `CAMOUFOX_PROFILE`, `CAMOUFOX_OS`,
 | Target | Purpose |
 | --- | --- |
 | `install` / `deps` | `uv sync` |
-| `browser` | Download the Camoufox build |
-| `doctor` | Show uv, Camoufox, Playwright and browser state |
+| `browser` | Download the Camoucat build |
+| `doctor` | Show uv, Camoucat, Playwright and browser state |
 | `start` / `start-headless` / `start-virtual` | Run the server |
 | `warm` | Visit common sites to seed profile cookies/history |
 | `demo` | Run the example agent loop |
@@ -447,18 +548,23 @@ uv run pytest                 # headless
 SMOKE_HEADED=1 uv run pytest  # headed (opens a window)
 ```
 
-The suite launches a real Camoufox with a temporary profile, starts the server
-in-process, and drives it against local HTTP fixtures — no network required. It
-covers snapshots and refs, batched fill/select/check/click, console coalescing,
-page errors, network events, stale-ref recovery, screenshots and artifacts,
-event paging and SSE, dialogs, `setFiles`, `dropFiles`, history/reload, tab
-lifecycle, and stop-on-error.
+The suite runs every test against **both backends**: the `camoufox` lane
+launches a real Camoucat with a temporary profile, and the `cdp` lane launches
+a scratch headless Chrome (`--remote-debugging-port=0`; skipped with an
+explicit message when no Chrome is found — set `CHROME_BIN` to point at one).
+Both lanes start the server in-process and drive it against local HTTP
+fixtures — no network required. It covers snapshots and refs, batched
+fill/select/check/click, console coalescing, page errors, network events,
+stale-ref recovery, screenshots and artifacts, event paging and SSE, dialogs,
+`setFiles`, `dropFiles`, history/reload, tab lifecycle, challenge detection,
+and stop-on-error.
 
 ## Layout
 
 ```
-src/camoufox_agent_server/
-  browser.py     Camoufox launch, profile, persisted fingerprint
+src/agent_browser/
+  browser.py     backend dispatcher + shared BrowserHandle
+  backends/      camoufox.py (launch, profile, fingerprint) and cdp.py (attach)
   manager.py     context and tab lifecycle, MRU tab, health
   session.py     one page: Playwright event wiring, evaluation, dialogs
   observe.py     in-page snapshot JS (refs, roles, names)
@@ -467,11 +573,11 @@ src/camoufox_agent_server/
   events.py      bounded coalescing event bus + summarizer
   server.py      FastAPI routes, SSE, artifacts
   challenge.py   heuristic captcha/challenge detection
-  cli.py         pi-camoufox entry point
-tests/           pytest suite + local fixtures
+  config.py      layered configuration (defaults < TOML < env < flags)
+  cli.py         agent-browser entry point
+tests/           pytest suite (both backend lanes) + local fixtures
 examples/        agent loop example
 scripts/         warm_profile.py (seed a new profile)
-skills/          pi skill for this server
 ```
 
 ## Security
@@ -479,15 +585,21 @@ skills/          pi skill for this server
 The API grants full control of a real browser profile. It binds to
 `127.0.0.1` and ships no authentication. Do not expose it to a network.
 `setFiles`/`dropFiles` accept arbitrary local paths, and `evaluate` runs
-arbitrary JavaScript in the page.
+arbitrary JavaScript in the page. Under `--backend cdp` that control extends
+to whatever Chrome you attached to, including your daily-driver tabs.
 
 ## Known limitations
 
-- **One browser process per server.** The context lives in-process; do not run
+- **One browser per server.** The context lives in-process; do not run
   multiple uvicorn workers.
-- **No attach mode.** Playwright owns the browser it launched. To reuse a
-  running profile, start a server with that `--profile`.
-- **Firefox, not Chromium.** Chromium-only features will differ.
+- **`cdp` acts on your real Chrome.** Tab closes, dialog dismissals and
+  overlay clicks land in the browser you see; use a dedicated Chrome profile
+  for agent work.
+- **Backend differences leak through.** Camoucat-only launch flags are
+  rejected under `cdp`; history navigation settles by polling rather than
+  load events there.
+- **Firefox or Chromium, depending on backend.** Chromium-only features
+  differ under `camoufox`; Firefox-only behavior differs under `cdp`.
 - **Action timeouts cancel the waiter, not necessarily the browser-side work.**
 - **Coalescing is lossy at cursor boundaries**, as with any merged stream.
 - **`--virtual-display` needs Xvfb and `setpriv`**, and has no GPU.
